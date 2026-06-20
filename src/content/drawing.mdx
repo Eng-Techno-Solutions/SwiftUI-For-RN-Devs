@@ -1,0 +1,443 @@
+---
+title: "Drawing & Shapes"
+description: "Built-in shapes, fills and strokes, gradients, custom Paths, and the immediate-mode Canvas — SVG and Skia, expressed declaratively."
+eyebrow: "SwiftUI"
+---
+
+SwiftUI draws vectors the way it lays out views: declaratively. A `Shape` is just a view
+that knows how to produce a `Path` for any given rectangle, so you style it with the same
+modifier vocabulary you already use for `Text` and `Image`. This page covers the built-in
+shapes, how to fill and stroke them, gradients, rolling your own `Path`, composing shapes
+onto other views, and dropping down to the immediate-mode `Canvas` when you have hundreds
+of elements to render.
+
+## Built-in shapes
+
+SwiftUI ships a handful of primitive shapes. Each is a `View` on its own — render it and it
+fills the space offered, painted in the current foreground style:
+
+```swift
+Rectangle()
+RoundedRectangle(cornerRadius: 16)            // uniform corner radius
+RoundedRectangle(cornerRadius: 16, style: .continuous)   // squircle / iOS-style corner
+Circle()                                      // largest circle that fits, centered
+Ellipse()                                     // fills the frame, oval
+Capsule()                                     // pill — fully rounded short edges
+UnevenRoundedRectangle(                       // per-corner radii (iOS 17+)
+    topLeadingRadius: 24, bottomLeadingRadius: 0,
+    bottomTrailingRadius: 0, topTrailingRadius: 24
+)
+```
+
+A bare shape has no intrinsic size — it expands to fill whatever its parent proposes, so you
+almost always pair it with `.frame` or let it back a sized view:
+
+```swift
+Circle()
+    .fill(.blue)
+    .frame(width: 60, height: 60)
+```
+
+The `.continuous` corner style is worth knowing: it produces the rounded-square *squircle*
+that matches app icons and system controls, visibly smoother than the default circular
+(`.circular`) corner at large radii.
+
+<Callout type="rn">
+
+These are `react-native-svg`'s `Rect`, `Circle`, and `Ellipse`, but as first-class views
+rather than children of an `<Svg>` element. There's no `Capsule` or `UnevenRoundedRectangle`
+in SVG — you'd fake them with `rx`/`ry` math or a `Path`. And there's no width/height *prop*:
+a SwiftUI shape sizes itself from layout (`.frame`), not from attributes on the element.
+
+</Callout>
+
+## Filling & stroking
+
+A shape conforms to `ShapeStyle` consumers, so you paint it with `.fill`, outline it with
+`.stroke`, or both. The order of operations matters — `.fill` returns a filled view, so to
+combine fill and stroke you chain them:
+
+```swift
+Capsule()
+    .fill(.yellow)
+    .stroke(.blue, lineWidth: 8)
+```
+
+`.stroke` accepts a plain width or a full `StrokeStyle` for dashes, caps, and joins:
+
+```swift
+Capsule()
+    .stroke(
+        Color.purple,
+        style: StrokeStyle(
+            lineWidth: 5,
+            lineCap: .round,      // .butt, .round, .square
+            lineJoin: .miter,     // .miter, .round, .bevel
+            dash: [5, 10],        // 5pt painted, 10pt gap, repeating
+            dashPhase: 0
+        )
+    )
+```
+
+`dash` is an array of alternating painted/unpainted run-lengths; `dashPhase` shifts where the
+pattern starts (animate it for a "marching ants" selection border).
+
+<Callout type="note" title="stroke vs strokeBorder">
+
+`.stroke` centers the line *on* the shape's edge, so half the line width spills outside the
+frame. `.strokeBorder` insets the stroke so it sits fully *inside* the bounds — what you want
+for a button outline that shouldn't bleed past its frame. Reach for `.strokeBorder` whenever
+the outline must stay within the layout box.
+
+```swift
+RoundedRectangle(cornerRadius: 12)
+    .strokeBorder(.secondary, lineWidth: 2)   // stays inside the frame
+```
+
+</Callout>
+
+<Callout type="rn">
+
+`.fill`/`.stroke` are SVG's `fill` and `stroke` props; `StrokeStyle` is `strokeWidth`,
+`strokeLinecap`, `strokeLinejoin`, and `strokeDasharray` rolled into one value type. The
+`.strokeBorder` inset is the headache you solve manually in SVG by shrinking the shape by
+`strokeWidth / 2` — SwiftUI gives you a dedicated modifier for it.
+
+</Callout>
+
+## Gradients & ShapeStyle
+
+`ShapeStyle` is the protocol behind anything you can paint with — `Color`, `Material`,
+`ImagePaint`, and the three gradients. Each gradient is itself a `ShapeStyle`, so it slots
+into `.fill`, `.foregroundStyle`, `.background`, and friends interchangeably.
+
+```swift
+LinearGradient(
+    colors: [.blue, .purple],
+    startPoint: .top, endPoint: .bottom
+)
+
+RadialGradient(
+    colors: [.yellow, .orange],
+    center: .center, startRadius: 0, endRadius: 120
+)
+
+AngularGradient(                    // conic — sweeps around the center
+    colors: [.red, .orange, .yellow, .green, .blue, .purple, .red],
+    center: .center,
+    startAngle: .degrees(0), endAngle: .degrees(360)
+)
+```
+
+For fine control, build any gradient from a `Gradient` with explicit `stops` instead of an
+evenly-spaced `colors` array:
+
+```swift
+LinearGradient(
+    stops: [
+        .init(color: .black, location: 0.0),
+        .init(color: .clear, location: 0.6)
+    ],
+    startPoint: .bottom, endPoint: .top
+)
+```
+
+The shorthand you'll reach for most is `Color.gradient` — it derives a subtle
+top-to-bottom shade from a single color, ideal for buttons and cards:
+
+```swift
+RoundedRectangle(cornerRadius: 16)
+    .fill(.blue.gradient)          // AnyGradient, auto light/dark aware
+```
+
+<Callout type="rn">
+
+`LinearGradient`/`RadialGradient` map to `react-native-linear-gradient` and
+`react-native-svg`'s `LinearGradient`/`RadialGradient` defs — but here a gradient is a
+*value*, not a wrapper component, so you pass it anywhere a color goes. `AngularGradient` is
+the conic gradient SVG lacks natively. `UnitPoint` (`.top`, `.center`, `.bottomTrailing`) is
+the 0–1 coordinate space CSS gradients use, not pixels.
+
+</Callout>
+
+## Custom shapes — the Path
+
+When the primitives don't cut it, conform a type to `Shape` and implement one method:
+`path(in rect: CGRect) -> Path`. SwiftUI hands you the rectangle to draw into; you return a
+`Path`. Because the rect is supplied at layout time, your shape is automatically resolution-
+and size-independent:
+
+```swift
+struct Triangle: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path { p in
+            p.move(to: CGPoint(x: rect.midX, y: rect.minY))    // apex
+            p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+            p.closeSubpath()
+        }
+    }
+}
+
+Triangle()
+    .fill(.green.gradient)
+    .frame(width: 120, height: 100)
+```
+
+A `Path` is built imperatively with a small drawing vocabulary — the same one you'd find in
+`CGContext` or the SVG `<path>` `d` attribute:
+
+```swift
+Path { p in
+    p.move(to: start)                              // M — pen up, jump
+    p.addLine(to: next)                            // L — straight segment
+    p.addQuadCurve(to: end, control: ctrl)         // Q — one control point
+    p.addCurve(to: end, control1: c1, control2: c2) // C — cubic Bézier
+    p.addArc(center: c, radius: r,
+             startAngle: .degrees(0), endAngle: .degrees(90),
+             clockwise: false)                     // A — arc segment
+    p.closeSubpath()                               // Z — close back to start
+}
+```
+
+`Path` also has convenience initializers — `Path(rect)`, `Path(ellipseIn:)`,
+`Path(roundedRect:cornerRadius:)` — so you rarely hand-trace a circle.
+
+<Callout type="tip">
+
+To *animate* a custom shape's parameter (an arc's sweep angle, a wedge's progress), make the
+parameter `var` and expose it through `animatableData`:
+
+```swift
+struct Arc: Shape {
+    var endAngle: Angle
+    var animatableData: Double {
+        get { endAngle.degrees }
+        set { endAngle = .degrees(newValue) }
+    }
+    func path(in rect: CGRect) -> Path { /* draw up to endAngle */ }
+}
+```
+
+Now `.animation(_:value:)` can tween it. See [Animations](/animations) for the broader
+`Animatable` story.
+
+</Callout>
+
+<Callout type="rn">
+
+`path(in:)` is `react-native-svg`'s `<Path d="…" />`, except you build it with typed method
+calls (`move`/`addLine`/`addQuadCurve`/`addArc`) instead of a `d` string. The crucial upgrade:
+SwiftUI passes you the live `rect`, so the path redraws to fit any size — no `viewBox`
+juggling, no manual scaling.
+
+</Callout>
+
+## Composing shapes onto views
+
+Shapes shine as *modifiers* on other views — backgrounds, outlines, and clips. The four you'll
+use constantly:
+
+```swift
+// Paint a shape behind content (the `in:` shorthand clips the style to a shape):
+Text("Tag")
+    .padding(.horizontal, 12).padding(.vertical, 6)
+    .background(.blue.opacity(0.15), in: .capsule)
+
+// Draw a shape in front:
+Image("avatar")
+    .overlay(Circle().strokeBorder(.white, lineWidth: 3))
+
+// Clip content to a shape's outline:
+Image("cover")
+    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+// Use a shape (or gradient, or any view) as an alpha mask:
+LinearGradient(colors: [.pink, .orange], startPoint: .leading, endPoint: .trailing)
+    .mask(Text("HELLO").font(.system(size: 80, weight: .black)))   // gradient text
+```
+
+`.clipShape` is the everyday rounded-corner tool; `.mask` is the more general operation —
+the masked view shows through wherever the mask is opaque, which is how you get gradient text
+or fade-out edges.
+
+<Callout type="note" title="containerRelativeShape">
+
+`.containerRelativeShape` is a placeholder shape that *inherits* the corner curvature of its
+nearest container (a widget, a grouped list row). Use it for nested content that should echo
+the outer corner radius without you hard-coding a number that drifts out of sync:
+
+```swift
+.clipShape(.containerRelative)   // matches the container's corner shape
+```
+
+It's most impactful in widgets, where the system dictates the outer corner radius.
+
+</Callout>
+
+<Callout type="rn">
+
+`.clipShape` is `borderRadius` plus `overflow: "hidden"` generalized to *any* shape, not just
+rounded rectangles. `.mask` has no clean RN-core equivalent — you'd reach for
+`@react-native-masked-view/masked-view` to get the same alpha-masking. `.overlay`/`.background`
+with `in:` replace the wrapper `<View>` you'd nest for a badge or outline.
+
+</Callout>
+
+## GeometryReader — reading size & coordinate spaces
+
+When a drawing must respond to its actual measured size — a chart bar at 30% height, a path
+scaled to the container — wrap it in `GeometryReader`. The proxy exposes `size` and a
+`frame(in:)` that converts the view's frame into a chosen coordinate space:
+
+```swift
+GeometryReader { geo in
+    Path { p in
+        p.move(to: CGPoint(x: 0, y: geo.size.height))
+        p.addLine(to: CGPoint(x: geo.size.width, y: 0))
+    }
+    .stroke(.blue, lineWidth: 2)
+}
+```
+
+Coordinate spaces let you ask "where am I relative to *what*":
+
+```swift
+geo.frame(in: .local)            // relative to this view's own origin
+geo.frame(in: .global)           // relative to the screen / window root
+geo.frame(in: .named("scroll"))  // relative to an ancestor you tagged
+```
+
+You tag an ancestor with `.coordinateSpace(.named("scroll"))`, then any descendant
+`GeometryReader` can measure its offset within it — the standard trick for a scroll-position
+readout.
+
+<Callout type="warn" title="Don't reach for it by reflex">
+
+`GeometryReader` greedily fills its parent and pins content to the top-leading corner, so
+dropping one in often breaks the surrounding layout — see [Layout](/layout) for the full
+warning. Use it only when you genuinely need the *number*. To read a view's size without
+hijacking layout, prefer `.onGeometryChange(for:of:action:)` or a size preference instead.
+
+</Callout>
+
+<Callout type="rn">
+
+`GeometryReader` is `onLayout` (and `Dimensions`), but as a wrapping container that hands you
+the size synchronously rather than a callback fired after mount. Named coordinate spaces are
+your `measureLayout(relativeTo:)` — the clean way to get a child's position inside a specific
+ancestor, like scroll offset, without a chain of `measure` calls.
+
+</Callout>
+
+## Canvas — immediate-mode drawing
+
+For hundreds or thousands of elements — a particle system, a sparkline over live data, a
+custom graph — building a separate `Shape` view per element is wasteful. `Canvas` gives you an
+immediate-mode `GraphicsContext`: one view, one closure, you draw imperatively into it. Nothing
+becomes a view, so there's no per-element layout cost:
+
+```swift
+Canvas { context, size in
+    for i in 0..<200 {
+        let x = Double(i) / 200 * size.width
+        let rect = CGRect(x: x, y: size.height / 2, width: 2, height: 2)
+        context.fill(Path(ellipseIn: rect), with: .color(.blue))
+    }
+}
+.frame(height: 120)
+```
+
+`GraphicsContext` exposes `fill`, `stroke`, `draw` (for text and images), plus transforms,
+clipping, blend modes, and opacity layers. To reuse a real SwiftUI view inside the canvas —
+an SF Symbol, styled `Text` — declare it as a tagged *symbol* and resolve it:
+
+```swift
+Canvas { context, size in
+    let star = context.resolveSymbol(id: 0)!
+    context.draw(star, at: CGPoint(x: size.width / 2, y: size.height / 2))
+} symbols: {
+    Image(systemName: "star.fill")
+        .foregroundStyle(.yellow)
+        .tag(0)
+}
+```
+
+<Callout type="rn">
+
+`Canvas` is Skia (`@shopify/react-native-skia`) — immediate-mode drawing where you issue draw
+calls instead of mounting nodes, with the same performance motivation: thousands of primitives
+without thousands of views/components. `GraphicsContext.fill`/`stroke` are Skia's
+`canvas.drawPath` / `Paint`. The `symbols:` resolver is roughly Skia's ability to draw an image
+or SVG into the canvas. Use shapes for a handful of elements; reach for `Canvas` when the count
+gets large.
+
+</Callout>
+
+## TimelineView — clock-driven drawing
+
+`Canvas` is static — it redraws only when its inputs change. To drive continuous or
+time-based drawing (a clock face, a live waveform, an idle animation), wrap it in
+`TimelineView`, which re-evaluates its body on a schedule and hands you each `date`:
+
+```swift
+TimelineView(.animation) { timeline in
+    Canvas { context, size in
+        let t = timeline.date.timeIntervalSinceReferenceDate
+        let angle = t.truncatingRemainder(dividingBy: 2) * .pi
+        let x = size.width / 2 + cos(angle) * 40
+        let y = size.height / 2 + sin(angle) * 40
+        context.fill(
+            Path(ellipseIn: CGRect(x: x - 8, y: y - 8, width: 16, height: 16)),
+            with: .color(.orange)
+        )
+    }
+}
+```
+
+The schedule controls how often the body re-runs: `.animation` (display-linked, ~60–120fps),
+`.periodic(from:by:)` for a fixed interval, or `.everyMinute` for a clock that ticks once a
+minute. Pick the slowest schedule that looks right — `.animation` runs every frame and costs
+battery.
+
+<Callout type="rn">
+
+`TimelineView(.animation)` is your `requestAnimationFrame` loop or Skia's `useClockValue` /
+`Animated` driver — a frame ticker that pushes the current time into your draw code. SwiftUI
+owns the clock and pauses it when the view is offscreen, so you don't start/stop a RAF loop or
+clean up timers yourself.
+
+</Callout>
+
+## .drawingGroup() — flatten into Metal
+
+By default each view renders independently. `.drawingGroup()` composites a subtree into a
+single offscreen image rendered by Metal, which can dramatically speed up complex vector
+drawing, many overlapping shapes, or heavy blend/blur effects:
+
+```swift
+ComplexVectorIllustration()
+    .drawingGroup()        // render the whole subtree as one Metal layer
+```
+
+It's a targeted optimization, not a default. It changes how the subtree rasterizes — text can
+soften, and it forces an offscreen pass that's wasteful for cheap content — so measure before
+and after, and apply it only where profiling shows a win.
+
+<Callout type="tip">
+
+Decision order for custom graphics: a handful of elements → built-in **shapes** and `Path`.
+Many elements or particle effects → **`Canvas`**. Time-driven → wrap in **`TimelineView`**. A
+heavy *static* vector subtree that's slow to composite → **`.drawingGroup()`**. Don't combine
+`Canvas` with `.drawingGroup()` — `Canvas` already rasterizes its own contents.
+
+</Callout>
+
+<Callout type="rn">
+
+`.drawingGroup()` is conceptually `shouldRasterize` / `renderToHardwareTextureAndroid` — flatten
+a subtree to a single cached texture so the GPU composites it cheaply. Same trade-off as on the
+web/native: great for an expensive static layer, wasteful for content that changes every frame
+or is already cheap.
+
+</Callout>

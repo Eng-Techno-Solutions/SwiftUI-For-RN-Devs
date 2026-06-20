@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
 import Topbar from './Topbar'
 import Sidebar from './Sidebar'
+import Footer from './Footer'
 
 export default function Layout() {
   const [navOpen, setNavOpen] = useState(false)
@@ -29,6 +30,7 @@ export default function Layout() {
         <Sidebar />
         <main className="content">
           <Outlet />
+          <Footer />
         </main>
       </div>
     </div>

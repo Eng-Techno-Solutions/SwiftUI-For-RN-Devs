@@ -1,0 +1,372 @@
+---
+title: "Assets & Resources"
+description: "The asset catalog, named colors, app icons, SF Symbols, custom fonts, and bundling arbitrary resources — plus rendering views to images."
+eyebrow: "SwiftUI"
+---
+
+Every app ships more than code: images, colors, an icon, fonts, JSON seed data. On
+iOS most of that lives in the **asset catalog** (`Assets.xcassets`) — a managed
+container Xcode compiles into an optimized format and serves the right variant from
+at runtime. This page covers what the catalog is, the asset *types* you'll use most
+(image sets, color sets, the app icon, SF Symbols), how to load loose files from the
+bundle, registering fonts, and `ImageRenderer`. For sizing, masking, and `AsyncImage`,
+see [Images & Media](/images) — this page is about where the resources *come from*.
+
+## What the asset catalog is
+
+`Assets.xcassets` is a folder of `.imageset`, `.colorset`, `.appiconset`, and similar
+bundles, each with a `Contents.json` describing its variants. At build time Xcode
+compiles the whole catalog into a single `Assets.car` file (a runtime-indexed binary),
+strips unused scales for the target device, and lets the OS pick the correct
+resolution and appearance for you. You reference assets **by name** — `Image("avatar")`,
+`Color("Brand")` — and never touch a filename or path.
+
+You *can* drop loose files (a `photo.png`, a `data.json`) straight into the app bundle
+instead. The difference: loose files have no variant system. You'd manage
+`photo@2x.png` / `photo@3x.png` naming yourself, and you'd load them by URL. The
+catalog exists to do that bookkeeping for you and to ship smaller, faster-to-load
+binaries. Rule of thumb: **images, colors, icons → catalog; raw data, fonts, bundled
+documents → loose files.**
+
+<Callout type="rn">
+
+In React Native you bundle an image with `require('./avatar.png')` and ship density
+variants with the `@2x` / `@3x` filename convention — `avatar@2x.png`. The asset
+catalog is the same idea, formalized: instead of filename suffixes, Xcode tracks the
+variants in a structured catalog and generates the right one at runtime. There is **no
+RN equivalent of the catalog itself** — it's an iOS build-tooling feature, not a
+JS-land concept.
+
+</Callout>
+
+## Image sets — scales, vectors, render modes
+
+An **image set** holds one logical image with up to three raster slots — **@1x / @2x /
+@3x** — for the three iPhone display densities. The OS reads the device scale and loads
+the matching slot; you never branch on it. Reference the set by its name:
+
+```swift
+Image("avatar")          // loads the @2x or @3x slot to match the device
+```
+
+A few inspector options on an image set are worth knowing:
+
+- **Single Scale** — collapse the three slots into one. Use it when you ship a vector
+  (PDF/SVG) or a pre-scaled raster that doesn't need density variants.
+- **Preserve Vector Data** — for a PDF or SVG asset, keep the vector so it scales up
+  crisply at any size (e.g. when shown larger than its natural size or scaled by
+  Dynamic Type). Without it, Xcode rasterizes once at the natural size.
+- **Render As** — `Original Image` paints the asset's own pixels; `Template Image`
+  discards color and treats the asset as a tintable mask, recolored by
+  `.foregroundStyle`. Template mode is how you make a custom monochrome icon respond to
+  tint like an SF Symbol.
+
+```swift
+// A template-rendered custom icon, tinted at the call site
+Image("customGlyph")
+    .renderingMode(.template)        // force template even if the asset says Original
+    .foregroundStyle(.accent)
+```
+
+<Callout type="note">
+
+`Image("name")` is fixed at its native size and ignores `.frame()` until you call
+`.resizable()`. That single rule trips up everyone — it's covered in depth on the
+[Images & Media](/images) page, so it isn't repeated here.
+
+</Callout>
+
+## Color sets — named, appearance-aware colors
+
+A **color set** is a named color with per-appearance variants — define one value for
+**Any** (light), one for **Dark**, and optionally **High Contrast** versions of each.
+At render time SwiftUI resolves the right one for the current color scheme and
+accessibility setting. Reference it with the `Color(_:)` initializer:
+
+```swift
+Color("Brand")                       // resolves light/dark/contrast automatically
+
+ZStack {
+    Color("Background")              // a full-bleed background layer
+    Text("Hello")
+        .foregroundStyle(Color("Foreground"))
+}
+```
+
+The initializer is `init(_ name: String, bundle: Bundle? = nil)` — pass a `bundle:` only
+when the color lives in a framework or package other than the main app. Defining colors
+in the catalog (rather than hardcoding `Color(red:green:blue:)` in code) is what gets
+you free dark-mode support: add a Dark variant in the inspector and every
+`Color("Brand")` updates with no code change.
+
+<Callout type="rn">
+
+This replaces a JS theme object with light/dark token maps that you'd switch on
+`useColorScheme()`:
+
+```jsx
+const colors = { brand: scheme === 'dark' ? '#0A84FF' : '#007AFF' }
+```
+
+In SwiftUI the *catalog* holds both variants and the system picks at render time, so
+`Color("Brand")` is already theme-aware — no hook, no conditional, no re-render plumbing.
+
+</Callout>
+
+## App icon & accent color
+
+Modern Xcode (15+) uses a **single 1024×1024 source image** in the `AppIcon` set and
+generates every required size automatically — no more filling in a dozen slots. Drop one
+high-res PNG (no transparency, no rounded corners — the system masks it) and you're done.
+You can still add Dark and Tinted icon variants for iOS 18 in the same set.
+
+The catalog also holds an **Accent Color** asset. Set one and it becomes your app's
+default tint — the color SwiftUI uses for buttons, links, toggles, and other
+interactive elements unless you override with `.tint(...)`. Reference it in code as
+`Color.accentColor` or the shorthand `.accent`:
+
+```swift
+Button("Continue") { advance() }
+    .tint(.accent)               // your catalog Accent Color
+```
+
+<Callout type="rn">
+
+There's no RN analog to the catalog app-icon flow — in bare RN you'd hand-generate a
+size matrix or lean on a tool, and Expo's `app.json` `icon` field is the closest
+parallel (one source image, the build tooling generates the rest). Xcode's
+single-1024 approach works the same way.
+
+</Callout>
+
+## SF Symbols
+
+SF Symbols is Apple's built-in vector icon library — thousands of glyphs that scale and
+weight like text, with zero asset imports. Load one by name with `Image(systemName:)`,
+and browse names in the free **SF Symbols** app. The basics (sizing with `.font` /
+`.imageScale`, tinting with `.foregroundStyle`) live in the
+[Component Catalog](/components) and [Images & Media](/images); this section covers the
+rendering and animation controls.
+
+```swift
+Image(systemName: "wifi")
+    .imageScale(.large)              // .small / .medium / .large, relative to context
+    .font(.title2)                   // symbols scale with the surrounding font
+    .fontWeight(.semibold)           // and take a weight, like text
+```
+
+### Rendering modes & multi-color
+
+`.symbolRenderingMode(_:)` decides how a layered symbol is colored. Pair it with
+`.foregroundStyle`, which takes up to three styles — one per layer in `.palette`:
+
+```swift
+// Monochrome (default) — single tint
+Image(systemName: "exclamationmark.triangle.fill")
+    .symbolRenderingMode(.monochrome)
+    .foregroundStyle(.purple)
+
+// Hierarchical — one tint, layers fade for depth
+Image(systemName: "exclamationmark.triangle.fill")
+    .symbolRenderingMode(.hierarchical)
+    .foregroundStyle(.purple)
+
+// Palette — explicit color per layer
+Image(systemName: "person.crop.circle.badge.plus")
+    .symbolRenderingMode(.palette)
+    .foregroundStyle(.white, .green)
+
+// Multicolor — the symbol's own built-in colors
+Image(systemName: "thermometer.sun.fill")
+    .symbolRenderingMode(.multicolor)
+```
+
+### Variants & variable value
+
+`.symbolVariant(_:)` switches a symbol to its `.fill`, `.circle`, `.square`, or
+`.slash` form without changing the name string — and they compose (`.circle.fill`).
+The `variableValue:` parameter on `Image(systemName:value:)` drives symbols that depict
+a level — Wi-Fi strength, volume — by partially filling their layers from `0` to `1`:
+
+```swift
+Label("Profile", systemImage: "person")
+    .symbolVariant(.circle.fill)     // renders person.circle.fill
+
+Image(systemName: "wifi", variableValue: 0.6)        // ~two of three arcs lit
+Image(systemName: "speaker.wave.3.fill", variableValue: volume)
+```
+
+### Symbol effects (iOS 17+)
+
+`.symbolEffect(_:)` animates a symbol — `.bounce`, `.pulse`, `.variableColor`, and
+more. Trigger on a state change with the `value:` form, or run it continuously:
+
+```swift
+// Bounce each time `likes` changes
+Image(systemName: "heart.fill")
+    .symbolEffect(.bounce, value: likes)
+
+// Continuous variable-color shimmer (e.g. a "connecting" indicator)
+Image(systemName: "wifi")
+    .symbolEffect(.variableColor.iterative)
+```
+
+<Callout type="rn">
+
+SF Symbols replaces `react-native-vector-icons` or a font-icon package — but it's
+richer: the icons ship in the OS (no bundle weight), inherit text size and weight, and
+`.symbolEffect` gives you bounce/pulse micro-interactions you'd otherwise hand-build with
+Reanimated. `Image(systemName: "heart.fill")` is roughly `<Icon name="heart" />`, minus
+the install and minus the asset bundle.
+
+</Callout>
+
+## Loose files & arbitrary bundle resources
+
+Not everything belongs in the catalog. Seed JSON, a Lottie file, a bundled PDF, a
+`.mp3` — drag these into the project (ensure they're in the target's *Copy Bundle
+Resources* phase) and load them by URL from `Bundle.main`:
+
+```swift
+// Load and decode a bundled JSON file
+func loadSeed<T: Decodable>(_ name: String, as type: T.Type) -> T {
+    guard let url = Bundle.main.url(forResource: name, withExtension: "json"),
+          let data = try? Data(contentsOf: url),
+          let decoded = try? JSONDecoder().decode(T.self, from: data)
+    else { fatalError("Missing or invalid \(name).json") }
+    return decoded
+}
+
+let products: [Product] = loadSeed("products", as: [Product].self)
+```
+
+`Bundle.main.url(forResource:withExtension:)` returns an optional `URL` (`nil` if the
+file isn't in the bundle). For images you stored loose rather than in the catalog,
+`UIImage(named:)` and `UIImage(contentsOfFile:)` also work — but prefer the catalog for
+images so you keep the scale/appearance variants.
+
+<Callout type="rn">
+
+This is the role `require('./data.json')` plays for static JSON, or reading from
+`assets/` in RN. The mapping:
+
+```jsx
+import products from './products.json'
+```
+
+In Swift you read the bundled file by name at runtime and decode it with
+`JSONDecoder` — there's no compile-time `import` of JSON. Anything you'd put in an RN
+`assets/` folder and resolve at runtime is a loose bundle resource here.
+
+</Callout>
+
+### Custom fonts
+
+Bundling a font is loose-resource work plus one `Info.plist` registration. Add the
+`.ttf`/`.otf` to the target, then list each filename under the **Fonts provided by
+application** key (`UIAppFonts`, an array of strings):
+
+```xml
+<key>UIAppFonts</key>
+<array>
+    <string>Inter-Regular.ttf</string>
+    <string>Inter-Bold.ttf</string>
+</array>
+```
+
+Then reference the font by its **PostScript name** (check it in Font Book — it often
+differs from the filename) via `Font.custom(_:size:)`:
+
+```swift
+Text("Headline")
+    .font(.custom("Inter-Bold", size: 22))
+```
+
+`.custom(_:size:)` opts out of Dynamic Type scaling; use
+`.custom("Inter", size: 17, relativeTo: .body)` to keep accessibility size scaling.
+
+<Callout type="warn">
+
+If the font silently falls back to system, the cause is almost always one of: the file
+isn't in *Copy Bundle Resources*, the filename in `UIAppFonts` is wrong, or you used the
+filename instead of the **PostScript name** in `.custom`. All three are easy to miss.
+
+</Callout>
+
+## Localized & device-specific variants
+
+The same name-based lookup powers localization and device targeting:
+
+- **Localized assets** — give an image set per-language variants (a screenshot with
+  localized UI, a region flag) and the OS serves the one matching the user's language,
+  same as it does for scale. String resources live in a **String Catalog**
+  (`.xcstrings`); see [Localization](/localization).
+- **Device-specific slots** — an image set can carry distinct artwork for iPhone vs iPad
+  (or any size class) via the *Devices* field in the inspector. `Image("name")` stays
+  the same in code; the catalog picks per device.
+- **Appearance & contrast** — the Any/Dark/High-Contrast slots you saw for color sets
+  also exist for image sets, so a logo can swap art in dark mode automatically.
+
+<Callout type="rn">
+
+In RN you'd branch in code with `Platform.select({ ios, android })` or
+`Platform.OS === 'ios'`, and pass explicit `@2x`/`@3x` files. The catalog inverts that:
+**one** name in code, and the variant matrix (scale, locale, device, appearance) is
+resolved by the OS at runtime — no conditional in your view.
+
+</Callout>
+
+## ImageRenderer — a view to an image
+
+Sometimes you need to turn rendered SwiftUI *into* an asset — a shareable card, a
+PNG export, a snapshot for a server. `ImageRenderer` (iOS 16+) rasterizes any `View`
+into a `UIImage` or `CGImage` on the main actor:
+
+```swift
+@MainActor
+func exportPNG(of card: some View) -> Data? {
+    let renderer = ImageRenderer(content: card)
+    renderer.scale = UIScreen.main.scale       // render at device resolution
+    return renderer.uiImage?.pngData()
+}
+
+// Inline, to a CGImage:
+let renderer = ImageRenderer(content: AwardCard(player: name))
+if let cgImage = renderer.cgImage {
+    upload(cgImage)
+}
+```
+
+Set `renderer.scale` for crisp output, then read `.uiImage`, `.cgImage`, or (for vector
+output) render into a PDF/SVG context. This is how you build "share as image" features
+from live SwiftUI views instead of hand-drawing into a graphics context.
+
+<Callout type="tip">
+
+`ImageRenderer` runs on the main actor and renders the view synchronously, so keep the
+captured view simple — it won't reflect async-loaded content (an in-flight `AsyncImage`)
+that hasn't resolved yet. Render after the data is in hand.
+
+</Callout>
+
+## Where does each thing go?
+
+| Resource                         | Where it lives                        | How you load it                          |
+| -------------------------------- | ------------------------------------- | ---------------------------------------- |
+| App image (raster/vector)        | `Assets.xcassets` image set           | `Image("name")`                          |
+| Themeable color                  | `Assets.xcassets` color set           | `Color("Brand")`                         |
+| App icon                         | `Assets.xcassets` AppIcon set         | (automatic — no code)                    |
+| App tint                         | `Assets.xcassets` Accent Color        | `.accent` / `.tint(.accent)`             |
+| System icon                      | built into the OS                     | `Image(systemName: "name")`              |
+| Custom font                      | loose file + `UIAppFonts` in plist    | `.font(.custom("PostScriptName", …))`    |
+| JSON / data / bundled document   | loose file in *Copy Bundle Resources* | `Bundle.main.url(forResource:…)`         |
+| A SwiftUI view as an image       | generated at runtime                  | `ImageRenderer(content:).uiImage`        |
+
+<Callout type="note">
+
+The through-line: **named, variant-bearing resources go in the catalog** (images,
+colors, icon) so the OS resolves scale/appearance/locale for you; **opaque blobs**
+(fonts, JSON, media) go in the bundle and you load them by URL. Get that split right and
+asset handling on iOS is mostly invisible.
+
+</Callout>

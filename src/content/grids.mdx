@@ -1,0 +1,466 @@
+---
+title: "Grids & Scroll Views"
+description: "ScrollView, lazy stacks and grids, the Grid/GridRow table layout, and the iOS 17 scroll APIs — virtualized, scroll-driven UI in SwiftUI."
+eyebrow: "SwiftUI"
+---
+
+`ScrollView` is your `ScrollView`; the lazy grids are your `FlatList` with `numColumns`; and
+`Grid`/`GridRow` is the one thing RN has no equivalent for — a real two-dimensional table
+layout. This page goes deep on scrolling containers and grids: how laziness actually works,
+the three `GridItem` sizing strategies, and the iOS 17 scroll modifiers (`.scrollPosition`,
+`.scrollTargetBehavior`, `.contentMargins`) that turn a `ScrollView` into a paged carousel
+or snapping gallery. For row-based collections see [Lists](/lists); for the layout primitives
+these sit inside see [Layout](/layout).
+
+## ScrollView basics
+
+A `ScrollView` scrolls a single content view along one or both axes. The content is anything —
+a stack, a grid, a custom view — and it's measured at its natural size, then scrolled:
+
+```swift
+ScrollView {                                  // .vertical by default
+    VStack(spacing: 16) {
+        ForEach(sections) { section in
+            SectionCard(section)
+        }
+    }
+    .padding()
+}
+
+ScrollView(.horizontal) { /* ... */ }         // horizontal only
+ScrollView([.horizontal, .vertical]) { /* */ } // both axes (e.g. a zoomable canvas)
+```
+
+Control the scroll bars with `.scrollIndicators`, and the bounce with
+`.scrollBounceBehavior`:
+
+```swift
+ScrollView { /* ... */ }
+    .scrollIndicators(.hidden)                // .visible, .hidden, .never, .automatic
+    .scrollBounceBehavior(.basedOnSize)       // no bounce when content fits
+    .scrollDisabled(isLocked)                 // freeze scrolling conditionally
+```
+
+<Callout type="rn">
+
+`ScrollView` maps almost one-to-one onto RN's `<ScrollView>`. The axis argument replaces the
+`horizontal` prop, `.scrollIndicators(.hidden)` is `showsVerticalScrollIndicator={false}`,
+and `.scrollDisabled(true)` is `scrollEnabled={false}`. The key difference: a SwiftUI
+`ScrollView` renders **all** of its content eagerly unless you put a *lazy* container inside
+it — see the next section.
+
+</Callout>
+
+<Callout type="warn">
+
+A `ScrollView` sizes its content at its natural size along the scroll axis. A child with
+`.frame(maxHeight: .infinity)` inside a vertical `ScrollView` collapses to its minimum,
+because "infinity" along the scroll axis is unbounded. Give scrollable content an intrinsic
+size or a fixed `.frame`, not a flexible one along the scroll direction.
+
+</Callout>
+
+## Lazy stacks: when laziness matters
+
+`VStack`/`HStack` build every child immediately. `LazyVStack`/`LazyHStack` build children
+only as they scroll into view and release them as they leave — the difference between
+mounting 10,000 views at once and mounting the ~15 on screen.
+
+```swift
+ScrollView {
+    LazyVStack(spacing: 12, pinnedViews: [.sectionHeaders]) {
+        ForEach(feed) { post in
+            PostCard(post)
+        }
+    }
+}
+```
+
+The rule of thumb: laziness matters when content is **long or expensive**. For a screen of a
+dozen cards, an eager `VStack` is simpler and avoids a frame of layout jitter. For an
+unbounded feed, lazy is mandatory or you pay the full build cost up front.
+
+| Container | Builds children | Use when |
+| --- | --- | --- |
+| `VStack` / `HStack` | All, eagerly | Short, bounded, fully-visible content |
+| `LazyVStack` / `LazyHStack` | On demand, as scrolled | Long or infinite scrolling content |
+
+<Callout type="rn">
+
+`LazyVStack` is `FlatList`'s windowing — only on-screen (plus a small buffer) rows exist.
+An eager `VStack` inside a `ScrollView` is RN's `<ScrollView>{items.map(...)}</ScrollView>`,
+which mounts everything. Unlike `FlatList`, the lazy stacks don't recycle view *instances*;
+they build and discard, which is why `List` (which does recycle) is still the better choice
+for uniform rows. See [Lists](/lists#scrollview-and-lazy-stacks) for the `List`-vs-stack call.
+
+</Callout>
+
+## LazyVGrid & LazyHGrid
+
+A lazy grid lays flowing content into tracks (columns for `LazyVGrid`, rows for `LazyHGrid`)
+and, like the lazy stacks, builds cells on demand. You describe the cross-axis tracks with an
+array of `GridItem`; content fills them in reading order. [Layout](/layout#grids) introduces
+the basics — here's the full sizing model and section pinning.
+
+```swift
+let columns = [
+    GridItem(.adaptive(minimum: 100), spacing: 12)
+]
+
+ScrollView {
+    LazyVGrid(columns: columns, spacing: 12) {
+        ForEach(photos) { photo in
+            PhotoCell(photo)
+        }
+    }
+    .padding(.horizontal)
+}
+```
+
+### The three GridItem sizing strategies
+
+`GridItem(_:spacing:alignment:)` takes a `.Size`. Each one answers "how wide is a track?"
+differently — and the number of `GridItem`s in the array is the number of tracks (except for
+`.adaptive`, which expands one entry into many):
+
+```swift
+GridItem(.fixed(120))                          // exactly 120pt
+GridItem(.flexible(minimum: 80, maximum: 200)) // share leftover space, clamped to a range
+GridItem(.adaptive(minimum: 100))              // pack as many ≥100pt tracks as fit
+```
+
+| `GridItem.Size` | Track count | Width behavior | CSS grid analog |
+| --- | --- | --- | --- |
+| `.fixed(120)` | one per entry | Always exactly 120pt | `120px` |
+| `.flexible(minimum:maximum:)` | one per entry | Splits remaining space equally, clamped | `minmax(min, max)` ≈ `1fr` |
+| `.adaptive(minimum:)` | many from one entry | Fits as many tracks as space allows | `repeat(auto-fill, minmax(100px, 1fr))` |
+
+```swift
+// Exactly three equal columns:
+let three = Array(repeating: GridItem(.flexible(), spacing: 8), count: 3)
+
+// A fixed sidebar track + a flexible content track:
+let split = [GridItem(.fixed(80)), GridItem(.flexible())]
+
+// Responsive: as many ~100pt columns as the width allows:
+let responsive = [GridItem(.adaptive(minimum: 100), spacing: 12)]
+```
+
+<Callout type="rn">
+
+`LazyVGrid` with `.adaptive(minimum:)` is the closest thing to `FlatList` `numColumns`
+combined with `flexWrap: "wrap"` — except the column count is computed from the available
+width instead of hard-coded. `.fixed`/`.flexible` arrays are the fixed-count cousin: an array
+of three `.flexible()` items is `numColumns={3}`. There's no per-track gap in `FlatList`;
+here each `GridItem` carries its own cross-axis `spacing`, and the grid's `spacing:` argument
+sets the main-axis gap between rows.
+
+</Callout>
+
+### Pinned section headers
+
+Pass `pinnedViews: [.sectionHeaders]` (or `.sectionFooters`) and wrap groups in `Section` to
+get sticky headers that stay pinned while their section scrolls — the grid equivalent of a
+`SectionList` with `stickySectionHeadersEnabled`:
+
+```swift
+LazyVGrid(columns: columns, spacing: 12, pinnedViews: [.sectionHeaders]) {
+    ForEach(albums) { album in
+        Section {
+            ForEach(album.photos) { photo in
+                PhotoCell(photo)
+            }
+        } header: {
+            Text(album.title)
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.bar)               // opaque so content scrolls behind it
+        }
+    }
+}
+```
+
+<Callout type="note">
+
+Pinned headers need an opaque background or content scrolls visibly behind them. Use a
+material like `.background(.bar)` or `.background(.regularMaterial)`. The same
+`pinnedViews:` parameter exists on `LazyVStack`/`LazyHStack`.
+
+</Callout>
+
+## Grid & GridRow — static 2D tables
+
+`Grid` (iOS 16+) is a different beast from the lazy grids. It's for **known, table-like**
+content where cells must align into columns *across rows* — something the lazy grids and RN
+both lack. You declare rows explicitly with `GridRow`; SwiftUI measures every cell and lines
+the columns up:
+
+```swift
+Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+    GridRow {
+        Text("Player").gridColumnAlignment(.leading)
+        Text("Wins")
+        Text("Losses")
+    }
+    Divider()
+    GridRow {
+        Text("Ada"); Text("12"); Text("3")
+    }
+    GridRow {
+        Text("Grace"); Text("9"); Text("6")
+    }
+}
+```
+
+A view *not* wrapped in a `GridRow` (like that `Divider()`) spans the full width as its own
+row. Two key per-cell modifiers:
+
+- `gridCellColumns(_:)` — make a cell span multiple columns.
+- `gridColumnAlignment(_:)` — override the alignment of the whole column the cell sits in.
+
+```swift
+Grid {
+    GridRow {
+        Text("Label").gridColumnAlignment(.trailing)  // this column is right-aligned
+        TextField("Value", text: $value)
+    }
+    GridRow {
+        Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])  // empty leading cell
+        Toggle("Spans both columns", isOn: $flag)
+            .gridCellColumns(2)
+    }
+}
+```
+
+`gridCellUnsizedAxes(_:)` tells the grid to ignore a cell when sizing a column or row — used
+for spacer/empty cells so they don't force a column wide.
+
+| | `Grid` / `GridRow` | `LazyVGrid` / `LazyHGrid` |
+| --- | --- | --- |
+| Purpose | Align cells into a 2D table | Flow content into tracks |
+| Columns align across rows | Yes | No (each cell independent) |
+| Lazy / virtualized | No — measures all cells | Yes |
+| Cell spanning | `gridCellColumns(_:)` | Not supported |
+| Good for | Forms, stat tables, finite layouts | Photo grids, long scrolling collections |
+
+<Callout type="rn">
+
+`Grid`/`GridRow` is **CSS Grid's `grid-template-columns` with auto-aligned tracks** — there's
+no React Native primitive for it; you'd nest `View` rows and hand-tune widths to fake column
+alignment. Because it measures every cell, it isn't lazy: keep it for finite tables (a scoreboard,
+a settings layout), and reach for `LazyVGrid` the moment the content scrolls indefinitely.
+
+</Callout>
+
+## Programmatic scrolling with ScrollViewReader
+
+`ScrollViewReader` hands you a `proxy` whose `scrollTo(_:anchor:)` jumps to any child that has
+an `.id(_:)`. The `anchor` controls where the target lands in the viewport:
+
+```swift
+ScrollViewReader { proxy in
+    ScrollView {
+        LazyVStack {
+            ForEach(messages) { message in
+                MessageRow(message)
+                    .id(message.id)
+            }
+        }
+    }
+    .onChange(of: messages.count) {
+        withAnimation {
+            proxy.scrollTo(messages.last?.id, anchor: .bottom)  // stick to newest
+        }
+    }
+}
+```
+
+`anchor` is a `UnitPoint`: `.top` aligns the target to the top edge, `.bottom` to the bottom,
+`.center` to the middle. Wrap the call in `withAnimation` for a smooth scroll, omit it to jump.
+
+<Callout type="rn">
+
+`proxy.scrollTo(id, anchor:)` is `flatListRef.current.scrollToItem({ item, viewPosition })`,
+where `anchor` is the `viewPosition` (0 = top, 0.5 = center, 1 = bottom). The reader must
+*wrap* the `ScrollView`, and every scrollable target needs an explicit `.id(...)` — that's the
+`item` you scroll to.
+
+</Callout>
+
+## iOS 17 scroll APIs
+
+iOS 17 added a set of modifiers that replace most reasons to drop down to `ScrollViewReader`
+and make snapping/paging carousels first-class.
+
+### Tracking & setting position with .scrollPosition
+
+`.scrollPosition(id:)` binds the top-most (or leading-most) visible item's id to state. Pair
+it with `.scrollTargetLayout()` on the container so SwiftUI knows which views are candidates.
+Read it to know where you are; **set** it to scroll there:
+
+```swift
+@State private var topItem: Photo.ID?
+
+ScrollView {
+    LazyVStack {
+        ForEach(photos) { photo in
+            PhotoCell(photo)
+        }
+    }
+    .scrollTargetLayout()                      // mark these children as scroll targets
+}
+.scrollPosition(id: $topItem)
+
+Button("Top") { withAnimation { topItem = photos.first?.id } }
+```
+
+<Callout type="rn">
+
+`.scrollPosition(id:)` is `onViewableItemsChanged` and `scrollToItem` collapsed into one
+two-way binding: read it for the visible item, assign it to scroll. No `ref`, no
+`ScrollViewReader`. The catch: `.scrollTargetLayout()` is required so the system can map ids
+to view geometry.
+
+</Callout>
+
+### Snapping & paging with .scrollTargetBehavior
+
+`.scrollTargetBehavior(_:)` controls where scrolling *settles*. `.paging` snaps a full
+container's worth at a time; `.viewAligned` snaps to individual views (each marked by
+`.scrollTargetLayout()`):
+
+```swift
+// Full-screen paging carousel:
+ScrollView(.horizontal) {
+    LazyHStack(spacing: 0) {
+        ForEach(pages) { page in
+            PageView(page).containerRelativeFrame(.horizontal)  // one page = one screen
+        }
+    }
+}
+.scrollTargetBehavior(.paging)
+
+// Snap to each card:
+ScrollView(.horizontal) {
+    LazyHStack(spacing: 16) {
+        ForEach(cards) { card in CardView(card) }
+    }
+    .scrollTargetLayout()
+}
+.scrollTargetBehavior(.viewAligned)
+```
+
+`containerRelativeFrame(.horizontal)` sizes a child to the scroll container's width — the
+clean way to make each child exactly one page.
+
+<Callout type="rn">
+
+`.scrollTargetBehavior(.paging)` is `pagingEnabled={true}`, and `.viewAligned` is what you'd
+build with `snapToInterval` / `snapToOffsets` plus `decelerationRate="fast"`. SwiftUI computes
+the snap offsets from the actual view geometry instead of you supplying a pixel interval.
+
+</Callout>
+
+### Margins, insets, and keyboard
+
+The remaining scroll modifiers fill in the edges:
+
+```swift
+ScrollView(.horizontal) { /* cards */ }
+    .contentMargins(.horizontal, 20, for: .scrollContent)  // inset content, not the scrollbar
+    .scrollClipDisabled()                                  // let cards overflow the bounds
+
+List(messages) { MessageRow($0) }
+    .scrollDismissesKeyboard(.interactively)               // drag down to dismiss keyboard
+    .safeAreaInset(edge: .bottom) {
+        ComposerBar()                                      // floats above, insets the scroll
+    }
+```
+
+- `.contentMargins(_:_:for:)` pads the scrollable content while keeping scroll indicators at
+  the true edge — better than `.padding` for carousels because the first/last item can still
+  scroll to the edge.
+- `.scrollClipDisabled()` lets content (a scaled-up centered card, a shadow) draw outside the
+  scroll view's bounds.
+- `.scrollDismissesKeyboard(_:)` is RN's `keyboardDismissMode` — `.interactively`, `.immediately`,
+  or `.never`.
+- `.safeAreaInset(edge:)` floats a bar at an edge and insets the scrollable content beneath it
+  so nothing hides behind it (see [Layout](/layout#geometryreader-safe-area)).
+
+<Callout type="tip">
+
+For a centered, focused carousel, combine three: `.scrollTargetBehavior(.viewAligned)` to
+snap, `.contentMargins(.horizontal, 40, for: .scrollContent)` so neighbors peek in, and
+`.scrollClipDisabled()` so the active card can scale beyond the edges. That's a polished
+gallery in three modifiers and zero gesture code.
+
+</Callout>
+
+## A real example: an adaptive photo grid
+
+Putting the grid and scroll pieces together — a responsive photo grid that fits as many
+~110pt columns as the screen allows, square cells, and a tap target per cell:
+
+```swift
+struct PhotoGrid: View {
+    let photos: [Photo]
+
+    private let columns = [GridItem(.adaptive(minimum: 110), spacing: 8)]
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: columns, spacing: 8) {
+                ForEach(photos) { photo in
+                    NavigationLink(value: photo) {
+                        AsyncImage(url: photo.thumbnailURL) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: {
+                            Color.secondary.opacity(0.15)
+                        }
+                        .aspectRatio(1, contentMode: .fit)   // square cells
+                        .clipShape(.rect(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+        .navigationTitle("Photos")
+    }
+}
+```
+
+The grid reflows automatically as the device rotates or the window resizes — no breakpoints,
+no `numColumns` recalculation on dimension change. See [Images](/images) for `AsyncImage` and
+[Navigation](/navigation) for the `NavigationLink(value:)` destination.
+
+<Callout type="rn">
+
+In RN this is a `FlatList` with `numColumns`, a recalculated column count from
+`useWindowDimensions()`, an aspect-ratio wrapper per cell, and an image-loading library.
+SwiftUI's `.adaptive` grid drops the dimension math, `AsyncImage` drops the image library,
+and `.aspectRatio(1, contentMode: .fit)` is `aspectRatio: 1` in a stylesheet.
+
+</Callout>
+
+## Choosing: Grid vs LazyVGrid vs List
+
+| Need | Reach for |
+| --- | --- |
+| Uniform rows with separators, swipe, select, edit | `List` ([Lists](/lists)) |
+| Long scrolling collection in columns (photos, cards) | `ScrollView` + `LazyVGrid` |
+| Flowing collection, columns needn't align across rows | `ScrollView` + `LazyVGrid` |
+| Cells that align into a 2D table (forms, stat sheets) | `Grid` / `GridRow` |
+| Horizontal carousel that snaps or pages | `ScrollView(.horizontal)` + `.scrollTargetBehavior` |
+| Long list of bespoke cards, no list chrome | `ScrollView` + `LazyVStack` |
+| Short, fully-visible content | `ScrollView` + `VStack` / eager grid |
+
+<Callout type="tip">
+
+Default to `List` for anything row-shaped — you get virtualization, separators, swipe
+actions, and edit mode for free, and recreating them on a `LazyVStack` is real work. Reach
+for `LazyVGrid` when you need columns, and `Grid` only when cells must align into a table.
+The iOS 17 scroll modifiers (`.scrollTargetBehavior`, `.scrollPosition`) layer onto any of
+the `ScrollView`-based options.
+
+</Callout>

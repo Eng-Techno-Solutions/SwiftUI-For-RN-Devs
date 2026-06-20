@@ -1,0 +1,413 @@
+---
+title: "Properties & Key Paths"
+description: "Stored, lazy, computed, and observed properties, plus subscripts, key paths, and the property-wrapper mechanism behind @State."
+eyebrow: "Swift Language"
+---
+
+Properties are the values a type stores or computes. Swift draws sharper lines than
+JavaScript does — stored vs computed, instance vs type, observed vs plain — and those
+lines explain a lot about how SwiftUI behaves. This page covers every property flavor,
+then `subscript`, key paths, and the property-wrapper mechanism that powers `@State`.
+The basics of stored properties first appear in
+[Structs, Classes & Enums](/structs-classes-enums); here we go deep on all of them.
+
+## Stored properties
+
+A stored property holds a value in the instance's memory. Declare it with `let`
+(constant) or `var` (mutable), with or without a default:
+
+```swift
+struct Account {
+    let id: Int                 // constant, set once at init
+    var balance: Double = 0     // mutable, with a default
+    var label: String           // no default → must be set in init
+}
+
+var a = Account(id: 1, label: "Checking")
+a.balance = 100                 // works — `a` is a var and `balance` is a var
+```
+
+A `let` stored property is fixed for the life of the instance and must have a value by
+the time `init` finishes. A `var` with a default can be omitted from the memberwise
+initializer. On a **value type**, mutating any stored property requires the instance
+itself to be a `var` — assign a struct to a `let` and the whole thing is frozen.
+
+<Callout type="rn">
+
+In JS these are just class fields. Swift splits them by mutability at the declaration:
+
+```jsx
+class Account {
+  id          // no const/let distinction on fields
+  balance = 0
+}
+```
+
+Swift's `let` field is genuinely immutable after init — there's no JS equivalent of a
+read-only instance field without `Object.freeze` or a `#private` getter. And there's no
+`undefined`: every stored property must hold a value before init returns.
+
+</Callout>
+
+## Lazy stored properties
+
+A `lazy` stored property doesn't run its initializer until the first time you read it.
+Use it for expensive setup you may not need, or for a value that depends on other
+properties being ready. It **must** be a `var` (it's assigned after init), and it's
+computed exactly once — the result is then stored:
+
+```swift
+struct DataImporter {
+    let filename: String
+    lazy var rows: [String] = Self.parse(filename)   // runs on first access only
+
+    static func parse(_ name: String) -> [String] { /* expensive */ [] }
+}
+
+var importer = DataImporter(filename: "data.csv")
+// nothing parsed yet
+let first = importer.rows.first   // parse() runs HERE, result cached
+```
+
+<Callout type="warn">
+Two real gotchas. First, accessing a `lazy` property **mutates** the instance (it writes
+the cached value), so on a struct you can only read it through a `var`, not a `let`.
+Second, `lazy` is **not thread-safe** — if two threads hit an unset `lazy` property at
+once, the initializer can run twice. Keep `lazy` to single-threaded setup.
+</Callout>
+
+<Callout type="rn">
+There's no first-class `lazy` field in JS. You'd hand-roll it with a backing field and a
+getter that memoizes: `get rows() { return this._rows ??= parse(...) }`. Swift makes that
+pattern a single keyword — but unlike your memoized getter, `lazy` is plain storage, not a
+computed property, so observers and `$` projections don't apply.
+</Callout>
+
+## Computed properties
+
+A computed property has **no storage**. It runs a getter every time you read it, and an
+optional setter when you assign. Use it for values derived from other state that you don't
+want to keep in sync by hand:
+
+```swift
+struct Rect {
+    var width: Double
+    var height: Double
+
+    var area: Double {              // read-only — `get` keyword omitted
+        width * height
+    }
+
+    var center: Double {
+        get { width / 2 }
+        set { width = newValue * 2 }    // `newValue` is the implicit setter argument
+    }
+}
+
+var r = Rect(width: 4, height: 2)
+r.area              // 8 — recomputed each read
+r.center = 5        // setter runs → width becomes 10
+```
+
+A getter-only computed property drops the `get { }` wrapper entirely. When you need a
+setter, the assigned value arrives as `newValue` by default (you can rename it:
+`set(newCenter) { … }`). A computed property is always a `var` — never `let` — because
+its value isn't fixed.
+
+| | **Stored** | **Computed** |
+| --- | --- | --- |
+| Has memory | Yes | No |
+| `let` allowed | Yes | No (always `var`) |
+| Runs code on access | No | Yes (every time) |
+| Can have observers | Yes (`willSet`/`didSet`) | No (use the setter) |
+| `static` / `lazy` | Yes | `static` yes, `lazy` no |
+
+<Callout type="rn">
+Computed `get`/`set` are exactly JS object getters and setters — `get area() { … }` and
+`set center(v) { … }` — or `Object.defineProperty(obj, 'area', { get, set })`. Same idea:
+no backing field, code runs on access. Just remember Swift recomputes on **every** read,
+so document anything that isn't O(1) and cache with `lazy` or a stored property if it's hot.
+</Callout>
+
+## Property observers — willSet / didSet
+
+Observers fire around changes to a **stored** property. `willSet` runs just before the
+change and exposes the incoming value as `newValue`; `didSet` runs just after and exposes
+the previous value as `oldValue`:
+
+```swift
+class Player {
+    var score: Int = 0 {
+        willSet { print("changing \(score) → \(newValue)") }
+        didSet  {
+            if score > oldValue { print("gained \(score - oldValue)") }
+        }
+    }
+}
+
+let p = Player()
+p.score = 10     // prints "changing 0 → 10" then "gained 10"
+```
+
+You can rename the parameters: `willSet(incoming)` and `didSet(previous)`. Two rules
+matter most:
+
+- **Observers do not fire during `init`.** Setting a property inside the initializer is
+  not an observed change — only later assignments trigger them.
+- **Observers are stored-only.** A computed property can't have them; put the side effect
+  in its `set` block instead.
+
+<Callout type="warn">
+Assigning a property's *same* value still fires both observers — Swift doesn't compare for
+equality first. If you want to skip no-op work, guard manually: `guard newValue != score
+else { return }` in `willSet`, or check `oldValue` in `didSet`. Also, an observer that
+reassigns the property inside `didSet` will **not** re-trigger itself (no infinite loop).
+</Callout>
+
+<Callout type="rn">
+
+`didSet` is the reactive setter you'd write by hand in JS to run a side effect on change:
+
+```jsx
+set score(v) { this._score = v; this.onChange?.() }
+```
+
+But it's just a plain side-effect hook — not state management. For UI that re-renders on
+change you want SwiftUI's `@State`/`@Observable`, not `didSet`. See [State](/state).
+
+</Callout>
+
+## Type properties — static and class
+
+A **type property** belongs to the type itself, not to any instance — shared across all
+instances, declared with `static`. On a **class**, `class` makes a *computed* type
+property that subclasses can `override`; `static` cannot be overridden:
+
+```swift
+struct Physics {
+    static let gravity = 9.81           // shared constant
+    static var simulationCount = 0      // shared mutable state
+}
+
+Physics.gravity                         // accessed on the type, not an instance
+Physics.simulationCount += 1
+
+class Theme {
+    static var name: String { "Base" }   // NOT overridable
+    class  var accent: String { "blue" } // overridable by subclasses
+}
+
+class DarkTheme: Theme {
+    override class var accent: String { "indigo" }   // `override` required
+}
+```
+
+A `static let` is computed lazily and exactly once on first access, and it's
+thread-safe — which is why `static let shared = …` is the idiomatic Swift singleton.
+Unlike a `lazy` instance property, you don't write `lazy`; type-level `static`
+constants are inherently lazy and safe.
+
+<Callout type="rn">
+`static` here is JS `static` on a class — shared per type. The twist is `class var`, which
+has no JS counterpart: it's a type-level property that participates in inheritance and can
+be overridden, whereas `static` is locked. Reach for `class` only when a subclass genuinely
+needs to override the type-level value.
+</Callout>
+
+## Subscripts
+
+A `subscript` lets your own type be indexed with `[ ]` syntax — the same notation arrays
+and dictionaries use. Define `subscript(_:)` with a getter (and optional setter):
+
+```swift
+struct Matrix {
+    private var grid: [Double]
+    let rows: Int, columns: Int
+
+    init(rows: Int, columns: Int) {
+        self.rows = rows
+        self.columns = columns
+        grid = Array(repeating: 0, count: rows * columns)
+    }
+
+    subscript(row: Int, column: Int) -> Double {     // multiple parameters
+        get { grid[row * columns + column] }
+        set { grid[row * columns + column] = newValue }
+    }
+}
+
+var m = Matrix(rows: 2, columns: 2)
+m[0, 1] = 4.2          // setter
+print(m[0, 1])         // 4.2 — getter
+```
+
+Subscripts can take any number of parameters of any type (not just `Int`), can be
+read-only (drop the `set` and the `get { }` wrapper), and can be overloaded — define
+several with different parameter types on the same type. They can also be `static`, and
+key paths (next section) work through them via the `[keyPath:]` subscript.
+
+<Callout type="rn">
+This is operator overloading for `[ ]`. JS has no clean equivalent — the nearest thing is a
+`Proxy` with a `get`/`set` trap, which is heavyweight and untyped. Swift's `subscript` is a
+plain, type-checked member: `obj[a, b]` calls your code with full inference and autocomplete.
+</Callout>
+
+## Key paths
+
+A key path is a typed, reusable reference to a property — a value you can pass around,
+store, and apply to any instance later. Write `\Type.property`; inside a context where the
+type is known, use the `\.shorthand`:
+
+```swift
+struct User {
+    var name: String
+    var age: Int
+}
+
+let nameKey = \User.name        // type: KeyPath<User, String>
+let ada = User(name: "Ada", age: 36)
+ada[keyPath: nameKey]           // "Ada" — apply the key path
+
+let names = users.map(\.name)               // [String] — \.name shorthand
+let sorted = users.sorted(using: KeyPathComparator(\.age))
+let total  = users.reduce(0) { $0 + $1.age }
+```
+
+Key paths come in a hierarchy by capability. `KeyPath` is read-only;
+`WritableKeyPath` can also write (to a `var` on a value type); `ReferenceWritableKeyPath`
+writes through a `class` reference. The writable forms support assignment through the
+`[keyPath:]` subscript:
+
+```swift
+let ageKey: WritableKeyPath<User, Int> = \User.age
+var bob = User(name: "Bob", age: 20)
+bob[keyPath: ageKey] = 21       // writes through the key path
+```
+
+<Callout type="note">
+`map(\.name)` works because a key path is implicitly convertible to a function
+`(User) -> String` — so anywhere a transform closure is expected, a key path can stand in.
+That's why `\.name`, `\.age`, and friends read so cleanly in `map`, `filter`, `sorted`,
+and `KeyPathComparator`.
+</Callout>
+
+<Callout type="rn">
+JS has no native key-path type. You fake it with a string and a helper like lodash
+`_.get(obj, 'user.name')` — stringly-typed, no autocomplete, no compile-time check. Or you
+pass `(u) => u.name` closures everywhere. Swift's `\User.name` is a real typed value the
+compiler verifies, and `map(\.name)` is the direct, safe replacement for `map(u => u.name)`.
+</Callout>
+
+### @dynamicMemberLookup
+
+A type marked `@dynamicMemberLookup` resolves dotted member access at runtime through a
+`subscript(dynamicMember:)`. Combined with key paths, it's how wrapper types (and SwiftUI
+bindings) forward property access to a value they wrap:
+
+```swift
+@dynamicMemberLookup
+struct Box<Wrapped> {
+    var value: Wrapped
+    subscript<T>(dynamicMember keyPath: KeyPath<Wrapped, T>) -> T {
+        value[keyPath: keyPath]
+    }
+}
+
+let boxed = Box(value: User(name: "Ada", age: 36))
+boxed.name      // "Ada" — forwarded to value.name via the key path
+```
+
+<Callout type="tip">
+`@dynamicMemberLookup` with a key-path subscript is type-safe — `boxed.nope` is a compile
+error because `\User.nope` doesn't exist. The string-keyed overload
+(`subscript(dynamicMember: String)`) is the loose, untyped version; prefer the key-path
+form unless you're bridging genuinely dynamic data.
+</Callout>
+
+## Property wrappers
+
+A property wrapper factors out a reusable get/set pattern into its own type. This is the
+exact mechanism behind `@State`, `@Published`, `@Binding`, and friends — they're all
+`@propertyWrapper` types. A wrapper must expose a `wrappedValue`, which is what you read
+and write when you use the wrapped property:
+
+```swift
+@propertyWrapper
+struct Clamped {
+    private var value: Int
+    private let range: ClosedRange<Int>
+
+    init(wrappedValue: Int, _ range: ClosedRange<Int>) {
+        self.range = range
+        self.value = min(max(wrappedValue, range.lowerBound), range.upperBound)
+    }
+
+    var wrappedValue: Int {
+        get { value }
+        set { value = min(max(newValue, range.lowerBound), range.upperBound) }
+    }
+}
+
+struct Settings {
+    @Clamped(0...100) var volume: Int = 50
+}
+
+var s = Settings()
+s.volume = 200      // setter clamps → 100
+s.volume = -5       // → 0
+```
+
+When you write `@Clamped(0...100) var volume: Int = 50`, the compiler stores a hidden
+`Clamped` instance and routes every read/write of `volume` through its `wrappedValue`.
+That's the whole trick: the wrapper intercepts access.
+
+### projectedValue and the $ prefix
+
+A wrapper can also expose a `projectedValue` — a second, related value reachable with the
+`$` prefix. This is exactly why `$count` gives you a `Binding` in SwiftUI: `@State`'s
+`projectedValue` is a `Binding`.
+
+```swift
+@propertyWrapper
+struct Logged {
+    private var value: Int
+    var wrappedValue: Int {
+        get { value }
+        set { value = newValue }
+    }
+    var projectedValue: Bool { value > 0 }   // exposed as $property
+
+    init(wrappedValue: Int) { value = wrappedValue }
+}
+
+struct Stats {
+    @Logged var count: Int = 0
+}
+
+var st = Stats()
+st.count        // wrappedValue → 0
+st.$count       // projectedValue → false
+```
+
+<Callout type="rn">
+
+A property wrapper is reusable get/set logic attached to a field — closest in JS to a
+decorator or a hand-written getter/setter pair you copy across classes:
+
+```jsx
+// what you'd do by hand in JS:
+set volume(v) { this._volume = clamp(v, 0, 100) }
+```
+
+Swift makes it a named, reusable type you apply with `@Clamped(...)`. And the `$projection`
+is the key insight for SwiftUI: `$count` isn't magic syntax — it's just the wrapper's
+`projectedValue`. `@State var x` stores the value; `$x` hands you a `Binding<X>`. See
+[State](/state) for how SwiftUI builds on this.
+
+</Callout>
+
+<Callout type="note">
+`@State`, `@Binding`, `@Environment`, and `@Bindable` are all property wrappers (or macros
+that generate one). Understanding `wrappedValue` and `projectedValue` here is what makes
+SwiftUI's `$` syntax stop feeling like magic — it's a plain language feature you just saw.
+</Callout>

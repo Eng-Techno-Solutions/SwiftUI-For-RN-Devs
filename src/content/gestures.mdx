@@ -1,0 +1,419 @@
+---
+title: "Gestures"
+description: "Tap, long-press, drag, magnify, and rotate — how SwiftUI recognizes touch input and feeds it into your state."
+eyebrow: "SwiftUI"
+---
+
+In React Native, touch handling means `Pressable`/`onPress` for the simple cases and
+`PanResponder` or `react-native-gesture-handler` for anything richer. SwiftUI splits the same
+spectrum into two tiers: one-line convenience modifiers for taps and long-presses, and
+composable `Gesture` values you attach with `.gesture(...)` for drags, pinches, rotations, and
+combinations. Both feed your `@State` the same way the rest of SwiftUI does. This page covers
+the full set, plus the transient-state tool (`@GestureState`) that makes drag interactions clean.
+
+## The simple modifiers: tap & long-press
+
+For the common cases you don't build a `Gesture` at all — you attach a modifier. `onTapGesture`
+takes an optional `count:` for multi-tap, and `onLongPressGesture` fires after a press is held:
+
+```swift
+Image(systemName: "heart")
+    .onTapGesture { like() }                 // single tap
+
+Image(systemName: "photo")
+    .onTapGesture(count: 2) { zoom() }       // double-tap
+
+Text("Hold me")
+    .onLongPressGesture(minimumDuration: 0.5) {
+        showMenu()                           // fires once the press is held long enough
+    } onPressingChanged: { isPressing in
+        // true on press-down, false on release/cancel — great for a "pressed" highlight
+        pressed = isPressing
+    }
+```
+
+`onTapGesture` also has a location-aware sibling further down — but if you only need "something
+was tapped," this is the whole API.
+
+<Callout type="rn">
+
+These are SwiftUI's `Pressable`. In React Native you'd write:
+
+```jsx
+<Pressable onPress={like} onLongPress={showMenu} delayLongPress={500}>
+  <Heart />
+</Pressable>
+```
+
+`onTapGesture(count: 2)` is the double-tap you'd otherwise hand-roll with timers in RN, and
+`onPressingChanged` is `onPressIn`/`onPressOut` collapsed into one boolean closure.
+
+</Callout>
+
+## Gesture values you attach with `.gesture()`
+
+When you need the gesture's *data* — where the finger is, how far it moved — you build a
+`Gesture` value and attach it with `.gesture(...)`. The four building blocks are `TapGesture`,
+`LongPressGesture`, `DragGesture`, plus the multi-touch ones in the next section. Each exposes
+`.onChanged { value in }` (fires continuously as the gesture updates) and
+`.onEnded { value in }` (fires once when it completes).
+
+`DragGesture` is the workhorse. Its `value` carries everything about the drag:
+
+```swift
+struct DraggableDot: View {
+    @State private var position = CGSize.zero
+
+    var body: some View {
+        Circle()
+            .fill(.blue)
+            .frame(width: 80, height: 80)
+            .offset(position)
+            .gesture(
+                DragGesture()
+                    .onChanged { value in
+                        position = value.translation       // live, tracks the finger 1:1
+                    }
+                    .onEnded { value in
+                        // settle wherever momentum would carry it
+                        position = value.predictedEndTranslation
+                    }
+            )
+    }
+}
+```
+
+The `DragGesture.Value` you get in those closures:
+
+| Property | Type | Meaning |
+| --- | --- | --- |
+| `translation` | `CGSize` | Total movement since the drag began (`location − startLocation`) |
+| `startLocation` | `CGPoint` | Where the finger first touched down |
+| `location` | `CGPoint` | Where the finger is right now |
+| `predictedEndTranslation` | `CGSize` | Where the drag would land given current velocity — use it for flick/momentum |
+
+`TapGesture(count:)` and `LongPressGesture(minimumDuration:)` are the value-bearing forms of the
+simple modifiers above; reach for them when you want to *compose* (next sections) rather than
+just run an action.
+
+<Callout type="rn">
+
+A `DragGesture` attached with `.gesture(...)` is your `PanResponder` / gesture-handler `Pan()`.
+`onChanged`/`onEnded` are the active and end phases:
+
+```jsx
+const pan = Gesture.Pan()
+  .onUpdate(e => { x.value = e.translationX; y.value = e.translationY })
+  .onEnd(e => { /* use e.velocityX for momentum */ })
+```
+
+`value.translation` is `event.translationX/Y`, and `predictedEndTranslation` saves you the
+`translation + velocity * decay` math you'd do by hand for a flick.
+
+</Callout>
+
+## Magnify & rotate (iOS 17 names)
+
+Pinch-to-zoom and two-finger rotation each have a dedicated gesture. On iOS 17+ they're
+`MagnifyGesture` and `RotateGesture` — the older `MagnificationGesture` / `RotationGesture` names
+are deprecated, so use the short ones.
+
+`MagnifyGesture`'s value exposes `magnification` (a `Double`, `1.0` at rest); `RotateGesture`'s
+exposes `rotation` (an `Angle`):
+
+```swift
+struct PinchRotate: View {
+    @State private var scale = 1.0
+    @State private var angle = Angle.zero
+
+    var body: some View {
+        Image("photo")
+            .scaleEffect(scale)
+            .rotationEffect(angle)
+            .gesture(
+                MagnifyGesture()
+                    .onChanged { value in scale = value.magnification }
+            )
+            .gesture(
+                RotateGesture()
+                    .onChanged { value in angle = value.rotation }
+            )
+    }
+}
+```
+
+`RotateGesture(minimumAngleDelta:)` lets you set how far the fingers must rotate before it
+engages, which keeps it from stealing a drag. To pinch *and* rotate at once, you compose them —
+see [composing gestures](#composing-gestures-and-or-then) below.
+
+<Callout type="rn">
+
+These are the pinch and rotation handlers you'd reach for `react-native-gesture-handler`'s
+`Gesture.Pinch()` and `Gesture.Rotation()` to get. `value.magnification` is the Pinch handler's
+`event.scale`; `value.rotation` (an `Angle`) is the Rotation handler's `event.rotation` (radians)
+— SwiftUI hands you a typed `Angle` instead of a raw number.
+
+</Callout>
+
+<Callout type="warn" title="Use the iOS 17 names">
+
+`MagnificationGesture` and `RotationGesture` still compile but are **deprecated**. Target
+`MagnifyGesture` (`value.magnification`) and `RotateGesture` (`value.rotation`). Note the value
+property names differ from the type names — it's `magnification`, not `magnificationBy`.
+
+</Callout>
+
+## @GestureState: transient state that auto-resets
+
+Here's the problem `@GestureState` solves. If you track a live drag in `@State`, you must
+remember to reset it yourself in `onEnded` — and if the gesture is *cancelled* (a phone call, a
+parent scroll view stealing it), `onEnded` may never run and your view is stuck mid-drag.
+
+`@GestureState` is state that exists **only while the gesture is active** and **automatically
+snaps back to its initial value the instant the gesture ends or is cancelled** — no cleanup, no
+stuck state. You update it through `.updating(_:body:)`:
+
+```swift
+struct PressHighlight: View {
+    @GestureState private var isPressing = false
+
+    var body: some View {
+        Circle()
+            .fill(isPressing ? .yellow : .green)
+            .frame(width: 100, height: 100)
+            .gesture(
+                LongPressGesture(minimumDuration: 1)
+                    .updating($isPressing) { currentState, gestureState, transaction in
+                        gestureState = currentState     // becomes false automatically on end
+                    }
+            )
+    }
+}
+```
+
+The `.updating` closure gets three arguments: the gesture's current `value`, an `inout` reference
+to your gesture state (write to it here), and the `transaction` (where you can attach an animation
+to the reset). The moment the press releases, `isPressing` returns to `false` on its own.
+
+<Callout type="note" title="@GestureState vs @State">
+
+Use `@GestureState` for the *transient* part of a gesture — the live offset, the "is pressing"
+flag — that should vanish when the finger lifts. Use plain `@State` for the *committed* result
+you want to keep, which you write in `onEnded`. A draggable card uses both: `@GestureState` for
+the in-flight drag, `@State` for the resting position. That combination is the [real example](#a-real-example-draggable-card-with-spring-snap-back)
+at the end.
+
+</Callout>
+
+<Callout type="rn">
+
+`@GestureState` is the shared value you reset to its base on gesture end. In Reanimated you write
+that cleanup yourself:
+
+```jsx
+const offset = useSharedValue(0)
+const pan = Gesture.Pan()
+  .onUpdate(e => { offset.value = e.translationX })
+  .onEnd(() => { offset.value = withSpring(0) })   // you must reset
+```
+
+SwiftUI's `@GestureState` resets for free when the gesture ends *or is cancelled* — you never
+write the `onEnd` snap-back for the transient value, which also means a stolen/cancelled gesture
+can't leave your UI stranded.
+
+</Callout>
+
+## Attaching: `.gesture` vs `.highPriorityGesture` vs `.simultaneousGesture`
+
+The same `Gesture` value behaves differently depending on which modifier attaches it — the
+difference is how it competes with gestures on *other* views (especially parents like a
+`ScrollView` or `List`):
+
+```swift
+view.gesture(myGesture)              // default — loses to existing/parent gestures on conflict
+view.highPriorityGesture(myGesture)  // wins over the view's own & child gestures
+view.simultaneousGesture(myGesture)  // runs alongside others; nobody has to lose
+```
+
+| Modifier | Behavior | Reach for it when |
+| --- | --- | --- |
+| `.gesture` | Standard priority; defers to conflicting gestures already present | The normal case |
+| `.highPriorityGesture` | Pre-empts the view's other gestures, including children | A tap on a card must win over a button inside it |
+| `.simultaneousGesture` | Recognized at the same time as others, no exclusivity | A long-press that should fire *while* a scroll still works |
+
+<Callout type="rn">
+
+This is gesture-handler's `Gesture.Race()` vs `Gesture.Simultaneous()` and the
+`requireToFail`/priority wiring, but resolved per-attachment instead of in a central config.
+`.highPriorityGesture` ≈ winning the race; `.simultaneousGesture` ≈ `Gesture.Simultaneous(...)`.
+
+</Callout>
+
+## Composing gestures: and / or / then
+
+Three operators combine two gestures into one, covering "both," "either," and "this then that":
+
+```swift
+// BOTH at once — pinch and rotate a photo together:
+let pinchRotate = MagnifyGesture().simultaneously(with: RotateGesture())
+
+// EITHER, first wins — a tap or a long-press, never both:
+let tapOrHold = TapGesture().exclusively(before: LongPressGesture())
+
+// THIS THEN THAT — must long-press to "pick up" before the drag is allowed:
+let pressThenDrag = LongPressGesture(minimumDuration: 0.4)
+    .sequenced(before: DragGesture())
+```
+
+| Operator | Result | Example use |
+| --- | --- | --- |
+| `.simultaneously(with:)` | Both recognized together | Pinch + rotate a photo |
+| `.exclusively(before:)` | First to succeed wins; the other is dropped | Tap vs. long-press on one view |
+| `.sequenced(before:)` | Second only starts after the first succeeds | Long-press to grab, then drag |
+
+`sequenced` hands `onChanged`/`updating` a layered enum value — `.first` while the leading gesture
+runs, `.second(_, value)` once the trailing one takes over — which you switch over to drive state:
+
+```swift
+LongPressGesture(minimumDuration: 0.4)
+    .sequenced(before: DragGesture())
+    .updating($dragState) { value, state, _ in
+        switch value {
+        case .first(true):                       state = .pressing
+        case .second(true, let drag):            state = .dragging(translation: drag?.translation ?? .zero)
+        default:                                  state = .inactive
+        }
+    }
+```
+
+<Callout type="rn">
+
+These map straight onto gesture-handler's composition API: `.simultaneously(with:)` is
+`Gesture.Simultaneous(a, b)`, `.exclusively(before:)` is `Gesture.Exclusive(a, b)`, and
+`.sequenced(before:)` is the `requireToFail`/chained pattern you'd wire up so a drag only starts
+after a long-press confirms. SwiftUI gives you the operators inline instead of a builder.
+
+</Callout>
+
+## Hit testing: shaping & disabling touch
+
+By default a view is tappable only where it actually draws pixels — a `Circle`'s transparent
+corners ignore touches, and `.padding` or `Spacer` is non-interactive. Three tools control this:
+
+```swift
+// Make the WHOLE frame tappable, including transparent areas:
+Circle()
+    .fill(.blue)
+    .contentShape(Rectangle())          // hit area = the full bounding rect
+    .onTapGesture { select() }
+
+// Turn touch handling off entirely (taps pass through to what's behind):
+overlayView
+    .allowsHitTesting(false)
+```
+
+`contentShape` is essential for tappable rows: a row that's mostly empty space won't respond to a
+tap on the gap unless you give it a hit shape. `allowsHitTesting(false)` is for decorative
+overlays — a gradient or badge that should never intercept touches meant for the content below.
+
+For taps that report *where* you touched, use `SpatialTapGesture`, whose value carries the
+`location`:
+
+```swift
+Rectangle()
+    .fill(.gray.opacity(0.2))
+    .gesture(
+        SpatialTapGesture()
+            .onEnded { value in
+                tapPoint = value.location       // CGPoint in the local coordinate space
+            }
+    )
+```
+
+`onTapGesture` also has a location-reporting form — `.onTapGesture(count:coordinateSpace:) { point in }`
+— giving you the same `CGPoint` without building a separate gesture.
+
+<Callout type="warn" title="Empty space isn't tappable by default">
+
+If a tappable `HStack` or list row ignores taps on its blank areas, it's almost always missing
+`.contentShape(Rectangle())`. SwiftUI only hits-tests drawn content, so a stack that's mostly
+`Spacer` has almost no touch target until you give it an explicit content shape.
+
+</Callout>
+
+<Callout type="rn">
+
+`contentShape` is the touch area you'd expand in RN with `hitSlop` or by padding a `Pressable`,
+and `allowsHitTesting(false)` is `pointerEvents="none"`. `SpatialTapGesture`'s `value.location` is
+the `event.nativeEvent.locationX/Y` you read off a tap.
+
+</Callout>
+
+## A real example: draggable card with spring snap-back
+
+This pulls the page together: `@GestureState` holds the live drag (auto-resets when the finger
+lifts), the gesture tracks the card 1:1, and `onEnded` either keeps the throw or springs the card
+home — animated, while the in-flight offset cleans itself up.
+
+```swift
+struct DraggableCard: View {
+    // Committed resting position — persists across drags.
+    @State private var position = CGSize.zero
+    // Transient live drag — auto-resets to .zero the instant the gesture ends.
+    @GestureState private var drag = CGSize.zero
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 20)
+            .fill(.blue.gradient)
+            .frame(width: 220, height: 300)
+            .offset(
+                width: position.width + drag.width,
+                height: position.height + drag.height
+            )
+            .gesture(
+                DragGesture()
+                    .updating($drag) { value, state, _ in
+                        state = value.translation            // live finger tracking
+                    }
+                    .onEnded { value in
+                        // Snap back if the throw was small; otherwise commit it.
+                        let threshold: CGFloat = 100
+                        withAnimation(.spring(duration: 0.4, bounce: 0.3)) {
+                            if abs(value.translation.width) < threshold {
+                                position = .zero             // snap home
+                            } else {
+                                position.width += value.predictedEndTranslation.width
+                                position.height += value.predictedEndTranslation.height
+                            }
+                        }
+                        // `drag` resets to .zero automatically — no cleanup here.
+                    }
+            )
+    }
+}
+```
+
+The card's visible offset is `position + drag`: `drag` provides smooth 1:1 motion during the
+gesture, then vanishes; `position` absorbs the result inside `onEnded`. Wrapping that final write
+in `withAnimation(.spring)` tweens the settle — and because `predictedEndTranslation` factors in
+velocity, a fast flick lands further than a slow drag, exactly like a real card. See
+[Animations](/animations) for the spring curves, and [State](/state) for how `@State` and
+`@GestureState` fit the broader data-flow story.
+
+<Callout type="tip">
+
+`.interpolatingSpring` is often the better release curve for flings because it carries the
+gesture's exit velocity into the animation, so the motion feels continuous rather than restarting.
+Use `.spring`/`.bouncy` for a deliberate snap-back, `.interpolatingSpring` when the card should
+keep coasting from the finger's speed.
+
+</Callout>
+
+<Callout type="rn">
+
+This is the Reanimated draggable you'd build with a `Gesture.Pan()` and a shared value: track in
+`onUpdate`, then `withSpring(0)` or commit in `onEnd`. The SwiftUI version splits the two states
+explicitly — `@GestureState` for the live drag (no manual reset, cancel-safe) and `@State` for the
+committed position — which is the cleanest way to express "follow the finger, then settle."
+
+</Callout>

@@ -1,0 +1,434 @@
+---
+title: "Component Catalog"
+description: "A reference catalog of the SwiftUI views you'll reach for daily — text, links, indicators, menus, containers, empty states, tables, and badges — mapped from React Native."
+eyebrow: "SwiftUI"
+---
+
+You already know the big interactive controls — `Button`, `TextField`, `Toggle`, `Slider`,
+`Picker` — from [Controls & Input](/controls). This page is the rest of the toolbox: the
+display views, action surfaces, and structural containers that fill out a real screen.
+Think of it as your "which SwiftUI view replaces this RN component" lookup, with a tight,
+correct example for each.
+
+## React Native → SwiftUI view map
+
+Start here. Most of what you reach for in React Native has a first-class SwiftUI view —
+often with the behavior baked in rather than assembled from a library.
+
+| React Native | SwiftUI | Notes |
+| --- | --- | --- |
+| `<Text>` | `Text` | Styled with modifiers; supports Markdown & `Date` formatting |
+| `<Text onPress>` / `Linking.openURL` | `Link`, `Text(...:)` + `openURL` | `Link` opens a `URL` for you |
+| `Share.share(...)` | `ShareLink` | System share sheet as a declarative view |
+| `<ActivityIndicator>` | `ProgressView()` | Indeterminate spinner; also value-based |
+| progress bar lib | `ProgressView(value:)` | Linear or circular, no dependency |
+| gauge / ring lib | `Gauge(value:in:)` | Native, multiple styles |
+| `<Menu>` (community) | `Menu` | Native pull-down menu |
+| long-press action sheet | `.contextMenu` | With optional preview |
+| `<View>` grouping | `Group`, `GroupBox` | Logical / titled grouping |
+| accordion lib | `DisclosureGroup` | Expand/collapse section |
+| responsive layout JS | `ViewThatFits` | Picks the first child that fits |
+| `<View style={{flex:1}}>` spacer | `Spacer` | Pushes siblings apart |
+| `<View>` hairline | `Divider` | 1px separator |
+| empty-list placeholder | `ContentUnavailableView` | iOS 17 standard empty state |
+| `<DataTable>` (paper) | `Table` | Sortable columns (iPad/Mac) |
+| notification dot | `.badge(_:)` | On list rows and tabs |
+
+<Callout type="rn">
+
+In React Native most of these are community packages — `@react-native-menu/menu`,
+`react-native-progress`, a DataTable from Paper, a share helper. SwiftUI ships them in the
+SDK, so the "pick a library and wire it up" step disappears. You import nothing; you call a
+view.
+
+</Callout>
+
+## Text & links
+
+`Text` is your `<Text>`, but it does more out of the box. It interpolates values, renders a
+**Markdown** string literal, and formats `Date`/numbers via `.formatted()` — no helper
+component required.
+
+```swift
+Text("Welcome back")
+    .font(.title2).bold()
+    .foregroundStyle(.primary)
+
+Text("Total: \(amount, format: .currency(code: "USD"))")   // formatted inline
+Text("Visit **apple.com** for *details*")                  // Markdown literal
+Text(event.date, style: .relative)                         // "2 hours ago", live-updating
+Text(event.date, format: .dateTime.weekday().day().month())
+```
+
+`Label` is the standard text-plus-SF-Symbol pairing — it adapts to context (icon-only in a
+toolbar, icon-and-title in a list) instead of you hand-building an `HStack`:
+
+```swift
+Label("Favorites", systemImage: "star.fill")
+Label("Trash", systemImage: "trash")
+    .labelStyle(.iconOnly)          // .titleOnly, .titleAndIcon
+```
+
+`Link` opens a `URL` when tapped — the declarative version of `Linking.openURL`. For
+programmatic navigation out, use the `openURL` environment action:
+
+```swift
+Link("Open docs", destination: URL(string: "https://developer.apple.com")!)
+
+Link(destination: URL(string: "https://apple.com")!) {
+    Label("Website", systemImage: "safari")
+}
+
+// Programmatic, e.g. from a button:
+@Environment(\.openURL) private var openURL
+Button("Email us") { openURL(URL(string: "mailto:hi@example.com")!) }
+```
+
+`ShareLink` presents the system share sheet — the same one you get from `Share.share` —
+straight from a tappable view:
+
+```swift
+ShareLink(item: URL(string: "https://example.com/post/42")!)
+
+ShareLink(
+    item: article.url,
+    subject: Text(article.title),       // pre-fills mail subject
+    message: Text("Thought you'd like this")
+) {
+    Label("Share", systemImage: "square.and.arrow.up")
+}
+```
+
+<Callout type="rn">
+
+`ShareLink` replaces importing `Share` and calling `Share.share({ url })` inside an
+`onPress`. It's a *view*, not an imperative call — you place it where the share affordance
+should live and SwiftUI wires the sheet. `Text`'s Markdown and `.formatted()` support means
+you rarely pull in a markdown renderer or a date library.
+
+</Callout>
+
+<Callout type="note">
+
+The Markdown shortcut only works for **string literals** baked into `Text(...)`. To render
+Markdown from a runtime `String`, parse it explicitly: `Text(try! AttributedString(markdown: raw))`.
+
+</Callout>
+
+## Indicators: ProgressView & Gauge
+
+`ProgressView()` with no value is your `<ActivityIndicator>` — an indeterminate spinner.
+Give it a `value:` (and an `in:` range) and it becomes a determinate bar or ring:
+
+```swift
+ProgressView()                                  // indeterminate spinner
+ProgressView("Loading…")                        // spinner + label
+
+ProgressView(value: progress)                   // 0...1 by default — linear bar
+ProgressView(value: bytes, total: totalBytes) { // explicit total
+    Text("Downloading")
+}
+
+ProgressView(value: progress)
+    .progressViewStyle(.circular)               // ring instead of bar (.linear is the default for values)
+```
+
+`Gauge` shows a value within a range with optional min/current/max labels — perfect for
+battery, speed, or capacity readouts. Pick the look with `.gaugeStyle`:
+
+```swift
+Gauge(value: batteryLevel, in: 0...100) {
+    Text("Battery")
+} currentValueLabel: {
+    Text("\(Int(batteryLevel))%")
+} minimumValueLabel: {
+    Text("0")
+} maximumValueLabel: {
+    Text("100")
+}
+.gaugeStyle(.accessoryCircular)     // .linearCapacity, .accessoryLinear, .accessoryCircularCapacity
+.tint(.green)
+```
+
+<Callout type="rn">
+
+`ProgressView()` is `<ActivityIndicator>`; `ProgressView(value:)` is the progress-bar
+library you'd otherwise add. `Gauge` has no core-RN equivalent — you'd reach for an SVG
+ring component. Here it's one view plus a style. Note the `Gauge` accessory styles shine on
+watchOS and in widgets, but `.linearCapacity` and `.accessoryCircular` work fine in an app.
+
+</Callout>
+
+## Menus & actions
+
+`Menu` is a native pull-down menu — tap the label, a list of actions drops down. Compose it
+from `Button`s, nested `Menu`s for submenus, and `Picker`s:
+
+```swift
+Menu("Options") {
+    Button("Duplicate", systemImage: "doc.on.doc") { duplicate() }
+    Button("Rename", systemImage: "pencil") { rename() }
+    Menu("Move to") {                                   // submenu
+        Button("Inbox") { move(.inbox) }
+        Button("Archive") { move(.archive) }
+    }
+    Divider()
+    Button("Delete", systemImage: "trash", role: .destructive) { delete() }
+}
+```
+
+Add a `primaryAction:` and the menu becomes a split control — tapping fires the action,
+long-pressing reveals the menu:
+
+```swift
+Menu {
+    Button("Save as Draft") { saveDraft() }
+    Button("Schedule…") { schedule() }
+} label: {
+    Label("Publish", systemImage: "paperplane")
+} primaryAction: {
+    publish()           // runs on a normal tap; menu opens on long-press
+}
+```
+
+`.contextMenu` is the long-press action menu attached to any view, optionally with a
+**preview** rendered alongside the menu:
+
+```swift
+Image("cover")
+    .contextMenu {
+        Button("Copy", systemImage: "doc.on.doc") { copy() }
+        Button("Delete", systemImage: "trash", role: .destructive) { delete() }
+    } preview: {
+        Image("cover").resizable().scaledToFit()    // larger preview on press
+    }
+```
+
+`ControlGroup` bundles related controls into a single segmented cluster — common in
+toolbars where several buttons should read as one unit:
+
+```swift
+ControlGroup {
+    Button("Bold", systemImage: "bold") { toggleBold() }
+    Button("Italic", systemImage: "italic") { toggleItalic() }
+    Button("Underline", systemImage: "underline") { toggleUnderline() }
+}
+```
+
+<Callout type="rn">
+
+`Menu` replaces `@react-native-menu/menu`, and `.contextMenu` replaces a long-press
+`ActionSheet`. The `primaryAction:` split-button pattern has no clean RN equivalent — you'd
+hand-roll a tap-vs-long-press gesture. Roles (`.destructive`) color and order items for you,
+so you don't restyle the "Delete" item by hand.
+
+</Callout>
+
+## Structure & containers
+
+These shape layout and grouping without painting anything themselves.
+
+`Group` applies a modifier or condition to several views at once without adding a stack —
+useful for staying under the 10-child `@ViewBuilder` limit or sharing a modifier:
+
+```swift
+Group {
+    Text("Line 1")
+    Text("Line 2")
+    Text("Line 3")
+}
+.font(.footnote)            // applied to all three, no extra container in the layout
+```
+
+`GroupBox` is a titled, visually-grouped container — a labeled card:
+
+```swift
+GroupBox("Account") {
+    Toggle("Public profile", isOn: $isPublic)
+    Toggle("Show email", isOn: $showEmail)
+}
+```
+
+`DisclosureGroup` is an expand/collapse accordion bound to a `Bool`:
+
+```swift
+@State private var showDetails = false
+
+DisclosureGroup("Shipping details", isExpanded: $showDetails) {
+    Text("Ships in 2–3 business days.")
+    Text("Free returns within 30 days.")
+}
+```
+
+`ViewThatFits` picks the **first** child that fits the available space — the declarative
+answer to measuring and branching on width in JS:
+
+```swift
+ViewThatFits {
+    Label("Add to Favorites", systemImage: "star")   // tried first
+    Label("Favorite", systemImage: "star")            // fallback if the first is too wide
+    Image(systemName: "star")                          // last resort
+}
+```
+
+`Spacer` pushes siblings apart inside a stack (greedy flexible space), and `Divider` draws
+a hairline separator:
+
+```swift
+HStack {
+    Text("Title")
+    Spacer()                // shoves the next item to the trailing edge
+    Text("Detail").foregroundStyle(.secondary)
+}
+
+VStack {
+    Text("Above")
+    Divider()
+    Text("Below")
+}
+```
+
+<Callout type="rn">
+
+`Spacer` is a `<View style={{flex: 1}}>` whose only job is to eat space. `ViewThatFits`
+replaces measuring `onLayout` and conditionally swapping components — SwiftUI tries each
+child and keeps the first that fits. `Group` has no DOM equivalent; it's closer to a React
+`<Fragment>` that can still carry a shared modifier.
+
+</Callout>
+
+<Callout type="note">
+
+For data-entry and settings screens, `Form` and `Section` give you the grouped iOS look for
+free — those, plus `LabeledContent`, live on [Controls & Input](/controls).
+
+</Callout>
+
+## Empty states: ContentUnavailableView
+
+Before iOS 17 you hand-built every "no results" / "nothing here yet" screen. `ContentUnavailableView`
+is the standard, centered empty state — icon, title, description, and optional actions:
+
+```swift
+ContentUnavailableView(
+    "No Bookmarks",
+    systemImage: "bookmark",
+    description: Text("Bookmarks you save will appear here.")
+)
+
+// Full builder form when you need action buttons:
+ContentUnavailableView {
+    Label("No Connection", systemImage: "wifi.slash")
+} description: {
+    Text("Check your network and try again.")
+} actions: {
+    Button("Retry") { reload() }
+}
+```
+
+It pairs with `.searchable` via the built-in `.search` variant, which auto-fills the query
+into its message — show it as an overlay when results are empty:
+
+```swift
+List(results) { row in Text(row.title) }
+    .searchable(text: $query)
+    .overlay {
+        if results.isEmpty && !query.isEmpty {
+            ContentUnavailableView.search(text: query)   // "No Results for "…""
+        }
+    }
+```
+
+<Callout type="rn">
+
+This replaces the `ListEmptyComponent` prop and the bespoke empty-state component you copy
+between screens. One view, system-styled, consistent across your app — and the `.search`
+variant knows the user's query without you threading it through.
+
+</Callout>
+
+## Data tables: Table
+
+`Table` renders sortable, columnar data — built for iPad and Mac, where horizontal space
+exists (on iPhone it collapses to the first column). Define `TableColumn`s by `KeyPath`, and
+bind `sortOrder` to make headers sortable:
+
+```swift
+struct Person: Identifiable {
+    let id = UUID()
+    let givenName: String
+    let familyName: String
+    let email: String
+}
+
+@State private var people: [Person] = loadPeople()
+@State private var sortOrder = [KeyPathComparator(\Person.givenName)]
+
+Table(people, sortOrder: $sortOrder) {
+    TableColumn("First", value: \.givenName)
+    TableColumn("Last", value: \.familyName)
+    TableColumn("Email", value: \.email)
+}
+.onChange(of: sortOrder) { _, order in
+    people.sort(using: order)       // re-sort when the user taps a header
+}
+```
+
+<Callout type="rn">
+
+`Table` is React Native Paper's `DataTable` with sorting built in — but it's optimized for
+large screens. On iPhone, prefer a `List` of rows (see [Lists & ScrollViews](/lists)); reach
+for `Table` on iPad/Mac targets where a true grid earns its keep.
+
+</Callout>
+
+## Badges & status
+
+`.badge(_:)` attaches a trailing count or label to **list rows** and **tab items** — the
+notification-dot pattern, no overlay math:
+
+```swift
+List {
+    Label("Inbox", systemImage: "tray").badge(12)
+    Label("Spam", systemImage: "xmark.bin").badge("New")   // string badge too
+    Label("Archive", systemImage: "archivebox").badge(0)   // 0 hides the badge
+}
+
+TabView {
+    MessagesView()
+        .tabItem { Label("Messages", systemImage: "message") }
+        .badge(unreadCount)        // red bubble on the tab
+}
+```
+
+<Callout type="rn">
+
+`.badge()` is the absolutely-positioned red bubble you'd otherwise layer onto a tab icon by
+hand. Passing `0` (or an empty string) hides it, so you can bind it straight to a count
+without an `if`. For full tab-bar setup see [Tabs](/tabs).
+
+</Callout>
+
+## Where the rest lives
+
+A few component families are big enough to have their own page. Quick pointers so you know
+where to go:
+
+- **Images & SF Symbols** — `Image`, `AsyncImage`, symbol rendering and variable color:
+  [Images](/images) and [Assets & Colors](/assets).
+- **Charts** — `Chart` with `BarMark` / `LineMark` / `SectorMark` and axis customization:
+  [Charts](/charts).
+- **Drawing & shapes** — `Rectangle`, `Circle`, `Capsule`, custom `Path`, gradients and
+  strokes: [Drawing & Shapes](/drawing).
+- **Lists & scrolling** — `List`, `ScrollView`, `ForEach`, swipe actions, pull-to-refresh:
+  [Lists & ScrollViews](/lists).
+- **Navigation** — `NavigationStack`, `NavigationLink`, `.sheet`, toolbars:
+  [Navigation](/navigation).
+
+<Callout type="tip">
+
+When you can't find a component, search SF Symbols and the SwiftUI view list before adding a
+dependency — the SDK covers far more than core React Native does, and a native view will
+always feel more at home than a JS-bridged one.
+
+</Callout>

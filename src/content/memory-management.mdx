@@ -1,0 +1,377 @@
+---
+title: "Memory Management"
+description: "How ARC tracks object lifetimes, why retain cycles form, and how to break them with weak, unowned, and capture lists."
+eyebrow: "Swift Language"
+---
+
+Coming from JavaScript, you've never thought about freeing memory — the garbage
+collector does it on its own schedule. Swift is different. It uses **ARC** (Automatic
+Reference Counting), which is automatic but *deterministic*: the compiler decides exactly
+when each object dies, at compile time. There's no background collector, no pauses, and no
+"eventually." The trade-off is that you must occasionally help ARC avoid one specific
+trap — the retain cycle. This page is about that bargain.
+
+## ARC vs garbage collection
+
+ARC tracks how many strong references point at each class instance. The moment that count
+hits zero, the object is deallocated — immediately, on the spot. The compiler inserts the
+bookkeeping (`retain` to increment, `release` to decrement) for you at compile time, so
+there's no runtime tracer scanning the heap.
+
+```swift
+class Logger {
+    let name: String
+    init(name: String) { self.name = name; print("\(name) init") }
+    deinit { print("\(name) deinit") }   // runs the instant refcount hits 0
+}
+
+func run() {
+    let a = Logger(name: "A")   // refcount 1
+    // ... `a` used here ...
+}                               // `a` goes out of scope → refcount 0 → "A deinit"
+```
+
+<Callout type="rn">
+
+JavaScript's garbage collector runs whenever the engine decides to, and crucially it can
+**detect and reclaim cycles** on its own:
+
+```jsx
+let a = { name: "A" }
+let b = { name: "B" }
+a.partner = b; b.partner = a   // cycle — GC handles it fine
+a = b = null                   // reclaimed later, automatically
+```
+
+In Swift, deallocation is *deterministic* (you can predict it to the line) but ARC
+**cannot** break cycles for you. That's the one job that lands on you — covered below.
+
+</Callout>
+
+<Callout type="note">
+ARC only applies to **reference types** — classes (and actors, closures). Value types
+like `struct`, `enum`, `Int`, and `String` aren't reference-counted; they're copied, so
+there's no shared lifetime to track and no `deinit`.
+</Callout>
+
+## Value vs reference, recap
+
+This distinction is the whole foundation, so it's worth restating. A `struct` is a
+**value** — assigning or passing it makes a copy, and the two sides are fully independent.
+A `class` is a **reference** — assigning or passing it shares one instance, and everyone
+sees the same mutations.
+
+```swift
+struct PointValue { var x: Int }
+class  PointRef   { var x: Int; init(x: Int) { self.x = x } }
+
+var a = PointValue(x: 1)
+var b = a            // COPY
+b.x = 99
+print(a.x)           // 1 — untouched
+
+let c = PointRef(x: 1)
+let d = c            // SHARED reference, same instance
+d.x = 99
+print(c.x)           // 99 — same object
+```
+
+Only the reference case needs ARC, because only there can multiple names keep one object
+alive. See [Structs, Classes & Enums](/structs-classes-enums) for the full breakdown of
+when to choose each.
+
+<Callout type="rn">
+In JS, objects and arrays are reference types (shared) and primitives are copied — same
+mental split. Swift just makes it explicit at the type level: `struct` = copied,
+`class` = shared.
+</Callout>
+
+## Strong references and deinit
+
+By default, every reference is **strong** — it keeps the object alive. An instance lives
+exactly as long as at least one strong reference points at it; when the last one goes
+away, ARC deallocates it and calls `deinit`.
+
+```swift
+class Person {
+    let name: String
+    init(name: String) { self.name = name }
+    deinit { print("\(name) deallocated") }
+}
+
+var p1: Person? = Person(name: "Ada")   // refcount 1
+var p2 = p1                             // refcount 2 — strong copy
+p1 = nil                                // refcount 1 — still alive
+p2 = nil                                // refcount 0 → "Ada deallocated"
+```
+
+`deinit` is your last-chance cleanup hook — close a file handle, cancel a timer, remove an
+observer. It takes no arguments and you never call it yourself; ARC does, deterministically.
+
+<Callout type="rn">
+There's no `deinit` in JS — you can't reliably run code when an object is collected
+(`FinalizationRegistry` exists but is explicitly non-deterministic and not for cleanup).
+In Swift, `deinit` is dependable: it fires the instant the last strong reference drops.
+</Callout>
+
+## Retain cycles
+
+Here's the trap. If two instances each hold a **strong** reference to the other, their
+refcounts can never reach zero — even after every outside reference is gone. ARC sees two
+live objects keeping each other alive and walks away. That memory leaks for the life of
+the process.
+
+```swift
+class Person {
+    let name: String
+    var apartment: Apartment?       // strong
+    init(name: String) { self.name = name }
+    deinit { print("\(name) gone") }
+}
+
+class Apartment {
+    let unit: String
+    var tenant: Person?             // strong — completes the cycle
+    init(unit: String) { self.unit = unit }
+    deinit { print("Apt \(unit) gone") }
+}
+
+var ada: Person? = Person(name: "Ada")
+var apt: Apartment? = Apartment(unit: "4A")
+
+ada!.apartment = apt   // Person → Apartment (strong)
+apt!.tenant = ada      // Apartment → Person (strong)  ← cycle formed
+
+ada = nil              // Person refcount still 1 (apt.tenant holds it)
+apt = nil              // Apartment refcount still 1 (ada.apartment held it)
+// Nothing prints. Both objects are leaked.
+```
+
+The three classic shapes of this bug: **two objects** referencing each other (above), a
+**closure capturing `self`** while `self` stores that closure, and a **delegate** held
+strongly by the object it points back to. All three are solved the same way — make one
+side of the loop non-owning.
+
+<Callout type="warn">
+A leaked object's `deinit` never runs. If you expected cleanup there (cancel a timer,
+unsubscribe) and it silently never happens, suspect a retain cycle. Xcode's Memory Graph
+Debugger and Instruments' **Leaks** tool both surface these visually.
+</Callout>
+
+## weak references
+
+A `weak` reference does **not** increase the refcount. It points at the object without
+keeping it alive, so it can't form a cycle. Because the target may be deallocated out from
+under it, a `weak` reference is always **optional** and **`var`** — ARC automatically sets
+it to `nil` the moment the object goes away.
+
+```swift
+class Apartment {
+    let unit: String
+    weak var tenant: Person?       // weak — breaks the cycle
+    init(unit: String) { self.unit = unit }
+    deinit { print("Apt \(unit) gone") }
+}
+```
+
+With `tenant` now `weak`, setting `ada = nil` drops the Person's refcount to zero: it
+deallocates, `tenant` auto-nils, and the Apartment can then deallocate too. Use `weak` for
+the reference that should *not* own its target — the "back-pointer" in a parent/child
+relationship, and almost every **delegate**.
+
+```swift
+protocol DataSourceDelegate: AnyObject { func didLoad() }
+
+class DataSource {
+    weak var delegate: DataSourceDelegate?   // delegates are weak by convention
+}
+```
+
+<Callout type="rn">
+There's no direct JS equivalent because the GC handles cycles for you. The closest analog
+is `WeakRef`/`WeakMap` — a reference that doesn't keep its target alive. In Swift, marking
+the non-owning side `weak` is the standard, expected fix, not an exotic optimization.
+</Callout>
+
+<Callout type="note">
+`weak` requires the type to be a class (a reference type). Constrain delegate protocols to
+`AnyObject` — `protocol DataSourceDelegate: AnyObject` — so the compiler will let you store
+them in a `weak var`.
+</Callout>
+
+## unowned references
+
+`unowned` is like `weak` but **non-optional** and it does **not** auto-nil. You're telling
+the compiler: "this reference never outlives its target, so it'll always be valid." Use it
+when the referenced object has the *same or longer* lifetime — a child that can't exist
+without its parent.
+
+```swift
+class Customer {
+    let name: String
+    var card: CreditCard?          // a customer may have no card → optional + strong
+    init(name: String) { self.name = name }
+    deinit { print("\(name) gone") }
+}
+
+class CreditCard {
+    let number: String
+    unowned let owner: Customer    // a card ALWAYS has an owner → unowned
+    init(number: String, owner: Customer) {
+        self.number = number; self.owner = owner
+    }
+    deinit { print("Card \(number) gone") }
+}
+```
+
+A `CreditCard` can never exist without its `Customer`, so `owner` is guaranteed valid for
+the card's whole life — `unowned` is correct and lets you avoid an optional you'd never
+need to check.
+
+<Callout type="warn" title="unowned crashes if you're wrong">
+If the target *is* deallocated and you then touch an `unowned` reference, your app
+**crashes** (it's accessing freed memory). `weak` would have safely become `nil` instead.
+Pick `unowned` only when the lifetime guarantee is real and obvious; when in doubt, use
+`weak` and unwrap. Never use `unowned` across an async boundary where timing is uncertain.
+</Callout>
+
+| | Optional? | Increments refcount? | On dealloc | Use when |
+| --- | --- | --- | --- | --- |
+| `strong` (default) | no | **yes** | keeps alive | the owning reference |
+| `weak` | **yes** (`var`) | no | auto-nils | non-owning, target may outlive-or-not |
+| `unowned` | no | no | **dangles → crash** | non-owning, target outlives the reference |
+
+## Capture lists in closures
+
+A closure captures the variables it uses by **strong** reference by default. If a class
+stores a closure that references `self`, you get the cycle: `self → closure → self`. The
+fix is a **capture list** — the `[ ]` at the start of the closure that overrides how a
+specific value is captured.
+
+```swift
+class Downloader {
+    var onDone: (() -> Void)?
+    var url = "https://example.com"
+
+    func leaky() {
+        onDone = { print(self.url) }          // closure captures self strongly → CYCLE
+    }
+
+    func fixed() {
+        onDone = { [weak self] in             // capture self weakly → no cycle
+            guard let self else { return }    // unwrap; bail if already gone
+            print(self.url)
+        }
+    }
+}
+```
+
+`[weak self]` makes `self` an optional inside the closure; the idiomatic `guard let self
+else { return }` unwraps it and exits early if the object has already deallocated. Use
+`[unowned self]` only when `self` is guaranteed alive whenever the closure runs (e.g. a
+synchronous callback you fully control):
+
+```swift
+button.onTap = { [unowned self] in self.handleTap() }   // self can't have died here
+```
+
+You can also capture **specific values** instead of the whole `self`, which both avoids the
+cycle and freezes the value at capture time:
+
+```swift
+let id = self.userID
+onDone = { [id] in send(id) }   // captures the Int by value, not self at all
+```
+
+See [Functions & Closures](/functions-closures) for closure syntax and escaping vs
+non-escaping. Note: a **non-escaping** closure (the default for function parameters) can't
+create a cycle because it doesn't outlive the call — you only need capture lists for
+closures that are *stored* or *escape*.
+
+<Callout type="rn">
+
+In React you reach for `useCallback` to keep a function identity stable across renders — a
+performance concern. Swift capture lists look similar but solve a *correctness* problem:
+preventing a memory leak. There's no JS equivalent because the GC reclaims captured-cycle
+closures on its own.
+
+</Callout>
+
+## SwiftUI & async cycle pitfalls
+
+The modern places these bugs hide:
+
+**View models that store closures.** An `@Observable` model holding a completion handler
+or a Combine sink that references `self` cycles exactly like the `Downloader` above. Use
+`[weak self]` in any closure the model retains.
+
+```swift
+@Observable
+final class FeedModel {
+    var items: [Item] = []
+
+    func subscribe() {
+        notifier.onUpdate = { [weak self] newItems in
+            self?.items = newItems            // optional-chain through weak self
+        }
+    }
+}
+```
+
+**`Task` capturing `self`.** A `Task` started from a method captures `self` strongly. For
+short-lived work that's fine — the `Task` finishes and releases `self`. The leak risk is a
+**long-lived or stored** `Task`, or one that retains `self` indefinitely:
+
+```swift
+func load() {
+    Task { [weak self] in
+        guard let self else { return }
+        let data = await fetch()
+        self.items = data
+    }
+}
+```
+
+<Callout type="tip">
+For a transient `Task` that completes quickly, capturing `self` strongly is fine and
+clearer — `self` is released as soon as the task ends. Reach for `[weak self]` when the
+`Task` is stored, cancellable, or its body could run long after the view is gone. Don't
+sprinkle `[weak self]` reflexively; it adds optional-unwrapping noise where it isn't needed.
+</Callout>
+
+**Escaping closures stored on a singleton.** Registering a callback on a long-lived object
+(a notification center, a shared manager) without `[weak self]` keeps the registrant alive
+forever. Always weak-capture `self` when the closure outlives the object that owns it.
+
+<Callout type="rn">
+SwiftUI `View`s are value types (structs), so they don't participate in retain cycles. The
+risk lives in the **reference-type** model behind them — your `@Observable` class. That's
+the layer to audit, the same way you'd watch for stale closures over state in a React hook.
+</Callout>
+
+## Identity: === vs ==
+
+Because classes are references, Swift gives you two different questions. `==` asks "are
+these **equal in value**?" (and you define what that means via `Equatable`). `===` asks
+"are these the **same instance**?" — the same allocation in memory.
+
+```swift
+let a = Person(name: "Ada")
+let b = Person(name: "Ada")
+let c = a
+
+a === c    // true  — same instance
+a === b    // false — two separate instances
+a !== b    // true  — identity not-equal
+
+// `==` is only available if Person conforms to Equatable;
+// you decide whether two distinct instances count as "equal".
+```
+
+<Callout type="rn">
+`===` here is **not** JavaScript's strict-equals. JS `===` skips type coercion but still
+compares primitives by value; for objects it happens to compare references. Swift splits
+the two cleanly: `===` is *identity only* (instances), `==` is *value equality* (which you
+opt into via `Equatable`). Identity applies to classes only — value types have no instance
+to compare.
+</Callout>

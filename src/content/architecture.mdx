@@ -1,0 +1,471 @@
+---
+title: "App Architecture"
+description: "How to structure a SwiftUI app — layering, single source of truth, the @Observable view-model pattern, dependency injection, and when MVVM is overkill."
+eyebrow: "Production"
+---
+
+SwiftUI doesn't ship an opinionated architecture the way some frameworks do — it gives you
+state primitives and lets you compose. That freedom is a trap if you don't pick a shape.
+This page is the pragmatic one: how to layer a real app, where state actually belongs, the
+`@Observable` view-model pattern that most production SwiftUI converges on, how to inject
+dependencies so you can test and swap them, and — just as important — when to skip the
+ceremony entirely.
+
+## The layers
+
+A mid-to-advanced app separates into four roles. Each layer knows only about the one below
+it, never above:
+
+```
+┌─────────────────────────────────────────────────┐
+│  View          declarative, "dumb" — renders     │
+│                state, forwards user intent        │
+│   owns ↓ via @State                               │
+├─────────────────────────────────────────────────┤
+│  ViewModel     @Observable class — presentation   │
+│                logic + view state (loading/error) │
+│   depends on ↓ (injected)                         │
+├─────────────────────────────────────────────────┤
+│  Service /     networking, persistence, side      │
+│  Repository    effects — behind a protocol        │
+│   returns ↓                                       │
+├─────────────────────────────────────────────────┤
+│  Model         plain value-type structs — your    │
+│                domain data, no behavior, Sendable │
+└─────────────────────────────────────────────────┘
+```
+
+The View is declarative and stateless beyond local UI flags. The ViewModel holds the
+screen's state and the logic to derive it. The Service does the actual I/O. The Model is
+inert data. Keep dependencies pointing one direction and each layer stays independently
+testable.
+
+<Callout type="rn">
+This is container-vs-presentational, formalized. The View is your presentational component;
+the ViewModel is the container / custom hook / Zustand store that holds state and effects;
+the Service is your `api.ts` client; the Model is your TypeScript `interface`. Same split
+you already draw in RN — SwiftUI just gives each layer a concrete language feature.
+</Callout>
+
+## Single source of truth: where state belongs
+
+Every piece of state has exactly one owner. The whole discipline of SwiftUI architecture is
+deciding *who* owns each value, then reading it everywhere else through a reference or a
+binding — never copying it. Three tiers, by scope:
+
+| Scope | Tool | Owner |
+| --- | --- | --- |
+| One view's transient UI (a toggle, a focused field) | `@State` value | the view itself |
+| One screen's state + logic | `@State` of an `@Observable` view model | the screen's root view |
+| Shared across screens (auth, cart, settings) | `@Observable` model in `@Environment` | the app or a feature root |
+
+The rule of thumb is **lift state up only as far as it actually needs to be shared, and no
+further**. A loading flag that one screen reads lives in that screen's view model, not in a
+global store. Promote a value to a wider scope the moment a second, unrelated view needs to
+read or mutate it — not before.
+
+```swift
+struct ProfileScreen: View {
+    @State private var isEditing = false       // local UI — stays here
+    @State private var model = ProfileModel()  // this screen's state — owned here
+
+    var body: some View { /* ... */ }
+}
+```
+
+The deep mechanics of `@State`, `@Binding`, `@Bindable`, and `@Environment` — who owns,
+who borrows, who reads — live in [State](/state). This page is about *which* of those tools
+each architectural layer reaches for.
+
+<Callout type="rn">
+"Single source of truth" is the same principle behind lifting state up in React or keeping
+one Zustand store per concern. The difference is enforcement: in SwiftUI a `@Binding` is a
+live two-way handle to the owner's value, so you can't accidentally fork state into two
+copies that drift — there's only ever one real value, and everyone else points at it.
+</Callout>
+
+## The @Observable view-model pattern
+
+The workhorse of production SwiftUI: a `class` marked `@Observable`, owned by the view via
+`@State`, holding the screen's state and the logic that drives it. The `@Observable` macro
+(from the Observation framework, iOS 17+) instruments every stored property so SwiftUI
+tracks exactly which ones each view reads and re-renders only on real changes.
+
+Model the screen's states explicitly. A loading screen has three honest outcomes — loading,
+loaded, failed — so make them an `enum` instead of juggling three loose booleans:
+
+```swift
+import Observation
+
+enum LoadState<Value> {
+    case loading
+    case loaded(Value)
+    case failed(String)
+}
+
+@MainActor
+@Observable
+final class FeedModel {
+    private(set) var state: LoadState<[Post]> = .loading
+
+    private let service: PostService          // injected dependency (below)
+
+    init(service: PostService) {
+        self.service = service
+    }
+
+    func load() async {
+        state = .loading
+        do {
+            let posts = try await service.fetchPosts()
+            state = .loaded(posts)            // back on the main actor — safe to assign
+        } catch {
+            state = .failed(error.localizedDescription)
+        }
+    }
+}
+```
+
+The view owns the model with `@State`, kicks off work with `.task`, and `switch`es over the
+state — no `if isLoading` / `else if error` ladder:
+
+```swift
+struct FeedView: View {
+    @State private var model: FeedModel
+
+    init(service: PostService) {
+        _model = State(initialValue: FeedModel(service: service))
+    }
+
+    var body: some View {
+        Group {
+            switch model.state {
+            case .loading:
+                ProgressView()
+            case .loaded(let posts):
+                List(posts) { post in Text(post.title) }
+            case .failed(let message):
+                ContentUnavailableView("Couldn't load", systemImage: "wifi.slash",
+                                       description: Text(message))
+            }
+        }
+        .task { await model.load() }          // runs on appear, cancels on disappear
+    }
+}
+```
+
+<Callout type="note">
+Mark the view model `@MainActor`. Its state drives the UI, so every mutation must land on
+the main thread. With `@MainActor` on the class, `load()` can `await` a background fetch and
+the assignment back to `state` is automatically hopped onto the main actor — no manual
+`DispatchQueue.main.async`. More on this isolation in [Concurrency](/concurrency).
+</Callout>
+
+<Callout type="warn" title="Own the model with @State, not a fresh init each render">
+A SwiftUI `View` is a value type recreated on every render, but `@State` storage persists
+across those recreations — so the model is created **once** and survives. Never store a view
+model in a plain `let` or build it inline in `body`; you'd get a brand-new instance (and lost
+state) every time the view re-renders.
+</Callout>
+
+<Callout type="rn">
+
+The `@Observable` view model is your custom hook or per-screen Zustand store: it holds the
+state and the actions, the view just renders it.
+
+```jsx
+function useFeed(service) {
+  const [state, setState] = useState({ kind: "loading" })
+  const load = useCallback(async () => {
+    try { setState({ kind: "loaded", posts: await service.fetchPosts() }) }
+    catch (e) { setState({ kind: "failed", message: e.message }) }
+  }, [service])
+  return { state, load }
+}
+```
+
+Same discriminated-union state, same injected service. SwiftUI's edge: observation is
+per-property and automatic, so you get fine-grained re-renders without selectors.
+
+</Callout>
+
+## Dependency injection
+
+A view model must never `new` up its own networking or database layer — that welds the two
+together and makes the model impossible to test. Instead, **define the service as a protocol
+and inject a conforming instance through the initializer**. The model depends on the
+abstraction; the concrete type is chosen from outside.
+
+```swift
+protocol PostService {
+    func fetchPosts() async throws -> [Post]
+}
+
+struct LivePostService: PostService {
+    let client: APIClient
+    func fetchPosts() async throws -> [Post] {
+        try await client.get("/posts")       // real network call — see Networking
+    }
+}
+```
+
+The model takes `PostService` (the protocol), so production passes `LivePostService` and a
+test passes a stub — same model, swapped collaborator:
+
+```swift
+struct MockPostService: PostService {
+    var result: Result<[Post], Error>
+    func fetchPosts() async throws -> [Post] { try result.get() }
+}
+
+// in a test:
+let model = FeedModel(service: MockPostService(result: .success([Post.sample])))
+await model.load()
+if case .loaded(let posts) = model.state {
+    #expect(posts.count == 1)
+}
+```
+
+For dependencies that genuinely span the whole app — the authenticated session, a feature
+flag store — inject through the **environment** instead of threading them through every
+initializer. Own the object at the app root with `@State`, provide it by type, read it by
+type anywhere below:
+
+```swift
+@main
+struct MyApp: App {
+    @State private var session = SessionStore()
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environment(session)         // provide by type
+        }
+    }
+}
+
+struct AccountView: View {
+    @Environment(SessionStore.self) private var session   // consume by type
+    var body: some View { Text(session.user.name) }
+}
+```
+
+<Callout type="tip">
+Use constructor injection for a view model's direct, screen-scoped collaborators (the one
+service it calls) and the environment for app-wide singletons (auth, theme, a shared cache).
+Constructor injection keeps the dependency explicit and testable; the environment avoids
+prop-drilling a value that nearly every screen needs. Don't push screen-local services into
+the environment — it hides the dependency and makes the model harder to test in isolation.
+</Callout>
+
+<Callout type="rn">
+Protocol-injected services are exactly how you'd inject a mockable API client in RN — pass
+the client in rather than importing a singleton, so tests hand over a fake. The `@Environment`
+path is your React Context / Zustand provider for app-wide deps. Full mechanics in
+[Environment](/environment), and the test-swapping payoff in [Testing](/testing).
+</Callout>
+
+## Keeping views small
+
+The most common SwiftUI smell is the **massive view**: one `body` that's 200 lines of nested
+`VStack`s, inline logic, and a dozen modifiers. It's hard to read, re-renders as one blob,
+and resists reuse. Three cheap tools fix it.
+
+Extract a meaningful chunk into its own `View` `struct` — the unit of both reuse and
+re-render granularity:
+
+```swift
+struct FeedView: View {
+    let posts: [Post]
+    var body: some View {
+        List(posts) { post in
+            PostRow(post: post)              // extracted — readable and reusable
+        }
+    }
+}
+
+struct PostRow: View {
+    let post: Post
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text(post.title).font(.headline)
+            Text(post.body).font(.subheadline).foregroundStyle(.secondary)
+        }
+    }
+}
+```
+
+Pull derived values into **computed properties** so `body` reads like a description, not a
+calculation. For a piece of layout you don't want to promote to a full `struct`, a
+`@ViewBuilder` helper or computed `some View` keeps it inline but named:
+
+```swift
+struct ProfileView: View {
+    let user: User
+
+    private var displayName: String {        // computed value
+        user.nickname ?? user.fullName
+    }
+
+    @ViewBuilder
+    private var header: some View {           // @ViewBuilder helper
+        Text(displayName).font(.largeTitle)
+        if user.isVerified {
+            Label("Verified", systemImage: "checkmark.seal")
+        }
+    }
+
+    var body: some View {
+        VStack { header; Divider(); /* ... */ }
+    }
+}
+```
+
+<Callout type="note">
+Extracting a subview is essentially free in SwiftUI — there's no measurable runtime cost to
+a deeper view tree, and it *improves* performance because a small view re-renders
+independently of its siblings. Split aggressively. A `body` longer than a screenful is a
+signal to extract.
+</Callout>
+
+<Callout type="rn">
+Same instinct as breaking a giant JSX return into small components — but with a bonus: each
+extracted SwiftUI view re-renders on its own, so pulling out a `PostRow` is also the
+fine-grained-memoization win you'd reach for `React.memo` to get. Smaller views are both
+cleaner *and* faster, with no `memo` wrapper to remember.
+</Callout>
+
+## Unidirectional data flow
+
+SwiftUI is unidirectional by construction. State flows **down** into views as a pure
+function (`body` renders the current state), and events flow **up** as method calls on the
+model that mutate state — which re-runs `body`. There's no two-way spaghetti: the only way
+to change the screen is to mutate the model, and the only way the view changes is because the
+model did.
+
+```
+   state ──────────▶  View renders body
+     ▲                      │
+     │                      │ user taps / types
+     │                      ▼
+   ViewModel.action()  ◀────┘   (mutates state → loop repeats)
+```
+
+User intent goes through a model method, never an ad-hoc mutation buried in the view. Async
+actions follow the same loop — the method `await`s the work and, back on the main actor,
+assigns the result:
+
+```swift
+@MainActor
+@Observable
+final class CartModel {
+    private(set) var items: [LineItem] = []
+    private(set) var isCheckingOut = false
+    private let service: CheckoutService
+
+    init(service: CheckoutService) { self.service = service }
+
+    func checkout() async {
+        isCheckingOut = true
+        defer { isCheckingOut = false }       // always resets, even on throw
+        do {
+            let order = try await service.submit(items)
+            items = []                        // mutate model on the main actor
+        } catch {
+            // surface error state here
+        }
+    }
+}
+```
+
+<Callout type="rn">
+This is Redux/Flux's one-way loop — dispatch an action, reducer updates state, view
+re-renders — minus the boilerplate. The view model method *is* the action creator and
+reducer fused; mutating `self.items` is the state update. Keep mutations inside model
+methods (your "actions") and the data flow stays as predictable as a reducer's, without the
+switch statement.
+</Callout>
+
+## A feature folder structure
+
+Organize by **feature**, not by layer. Grouping every view in one `Views/` folder and every
+model in `Models/` scatters a single feature across the project; grouping by feature keeps
+everything you touch for one screen together.
+
+```
+MyApp/
+├─ App/
+│  ├─ MyApp.swift                 // @main, root environment injection
+│  └─ RootView.swift
+├─ Features/
+│  ├─ Feed/
+│  │  ├─ FeedView.swift           // View
+│  │  ├─ FeedModel.swift          // @Observable view model
+│  │  ├─ PostRow.swift            // extracted subview
+│  │  └─ PostService.swift        // protocol + Live impl
+│  └─ Profile/
+│     ├─ ProfileView.swift
+│     └─ ProfileModel.swift
+├─ Models/
+│  └─ Post.swift                  // shared domain structs (Codable, Sendable)
+├─ Networking/
+│  └─ APIClient.swift             // shared, cross-feature
+└─ Shared/
+   └─ ContentUnavailableView+Ext.swift
+```
+
+Shared, cross-cutting code (the `APIClient`, domain models used by many features, reusable
+UI) lives in top-level folders. Anything used by exactly one feature stays inside that
+feature's folder. The test is: deleting a feature should mean deleting one folder.
+
+<Callout type="tip">
+Don't over-nest early. A three-screen app doesn't need a `Features/` tree — start flat and
+introduce folders when the file count makes finding things slow. Structure should follow the
+app's actual size, not a template you imposed on day one.
+</Callout>
+
+## When MVVM is overkill
+
+A view model per view, dogmatically, is a real cost — extra files, extra indirection, extra
+ceremony for a screen that has none of the problems MVVM solves. **Skip the view model when
+a screen has no async work, no non-trivial logic, and no state worth isolating.** Plain
+`@State` in the view is the right tool:
+
+```swift
+struct SettingsView: View {
+    @AppStorage("isDarkMode") private var isDarkMode = false
+    @State private var notificationsEnabled = true
+
+    var body: some View {
+        Form {
+            Toggle("Dark mode", isOn: $isDarkMode)
+            Toggle("Notifications", isOn: $notificationsEnabled)
+        }
+    }
+}
+```
+
+No logic to test, no service to inject, no derived state — a view model here is pure
+overhead. Reach for the `@Observable` model the moment a screen grows real responsibilities:
+loading from a service, multi-step validation, derived state that several controls share, or
+logic you want to unit-test without rendering the view.
+
+| Screen has… | Use |
+| --- | --- |
+| Just toggles / a form, no logic | plain `@State` in the view |
+| Async loading, error states, testable logic | `@Observable` view model |
+| State shared across multiple screens | `@Observable` model in `@Environment` |
+
+<Callout type="rn">
+Same call you make in React: trivial screens use local `useState`; you only reach for a
+custom hook or a store when there's logic, effects, or shared state to justify it. Nobody
+writes a Zustand store for a settings toggle. SwiftUI is identical — `@State` for the simple
+case, a view model when complexity earns it, never per-view by reflex.
+</Callout>
+
+<Callout type="tip">
+The pragmatic default: start every screen with plain `@State`. Promote to an `@Observable`
+view model the first time you add async loading or logic you'd want to test, and promote
+shared state into the [Environment](/environment) the first time a second screen needs it.
+Let complexity pull the architecture up — don't push it down preemptively.
+</Callout>

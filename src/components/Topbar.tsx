@@ -18,6 +18,14 @@ export default function Topbar({ onMenuToggle }: TopbarProps) {
       </Link>
       <span className="spacer" />
       <span className="ghlink">Swift &amp; SwiftUI reference</span>
+      <a
+        className="powered-by"
+        href="https://engtechnos.com"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        Powered by <strong>Eng Techno</strong>
+      </a>
     </header>
   )
 }

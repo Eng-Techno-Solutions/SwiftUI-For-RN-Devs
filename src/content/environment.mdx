@@ -1,0 +1,406 @@
+---
+title: "Environment & Dependency Injection"
+description: "How SwiftUI passes shared values and observable models down the view tree without prop drilling — and how preferences send data back up."
+eyebrow: "SwiftUI"
+---
+
+The environment is SwiftUI's dependency-injection system: a typed bag of values that
+flows *down* the view tree, readable by any descendant without threading parameters
+through every initializer in between. It carries both framework-supplied values (color
+scheme, locale, a dismiss action) and your own shared models. This page is the data-flow
+counterpart to [State](/state) — where that page owns and mutates state, this one moves
+it across distance. It also covers `PreferenceKey`, the one channel that runs the other
+way: child *up* to parent.
+
+## The Environment concept
+
+Every view sits in an environment — an inherited set of key/value pairs. A parent can
+write a value once; every descendant, however deep, can read it. Nothing in between needs
+to know the value exists or pass it along. This is the cure for prop drilling: instead of
+forwarding `colorScheme` (or a `settings` object) through ten intermediate views, you set
+it at the top and read it where it's needed.
+
+```swift
+struct RootView: View {
+    var body: some View {
+        ContentView()
+            .environment(\.locale, Locale(identifier: "ar"))   // set once at the top
+    }
+}
+
+struct DeepLabel: View {                                       // ten layers down
+    @Environment(\.locale) private var locale                  // read directly
+    var body: some View { Text(locale.identifier) }
+}
+```
+
+Two distinct things travel through the environment: **built-in values** keyed by a key
+path (`\.locale`, `\.colorScheme`), and **objects** injected and read by their *type*.
+Both use the same `@Environment` wrapper to read; they differ only in how you address them.
+
+<Callout type="rn">
+The environment is React Context, built into the framework and always present. A parent
+"providing" a value is `<Context.Provider value={…}>`; a descendant reading it with
+`@Environment` is `useContext`. The difference: there's a tree of contexts already wired
+up for system values (theme, locale, dismiss), so you consume those without creating a
+provider yourself.
+</Callout>
+
+## Reading built-in values
+
+SwiftUI ships dozens of environment values keyed by a key path on `EnvironmentValues`.
+You read one with `@Environment(\.keyPath)`. The view re-renders automatically whenever
+that value changes.
+
+```swift
+struct AdaptiveView: View {
+    @Environment(\.colorScheme) private var colorScheme         // .light / .dark
+    @Environment(\.dynamicTypeSize) private var typeSize        // user's text-size setting
+    @Environment(\.horizontalSizeClass) private var hSizeClass  // .compact / .regular
+    @Environment(\.locale) private var locale
+    @Environment(\.isEnabled) private var isEnabled             // is this subtree enabled?
+
+    var body: some View {
+        VStack {
+            Text(colorScheme == .dark ? "Dark mode" : "Light mode")
+            if hSizeClass == .regular { Text("Wide layout (iPad / landscape)") }
+            if typeSize >= .accessibility1 { Text("Large accessibility text") }
+        }
+        .opacity(isEnabled ? 1 : 0.4)
+    }
+}
+```
+
+Some built-in values are **actions** you call rather than data you read — `dismiss`,
+`openURL`, and `refresh` are callable values:
+
+```swift
+struct DetailView: View {
+    @Environment(\.dismiss) private var dismiss                 // pop / dismiss the screen
+    @Environment(\.openURL) private var openURL                 // open a link via the system
+
+    var body: some View {
+        VStack {
+            Button("Visit site") { openURL(URL(string: "https://swift.org")!) }
+            Button("Close") { dismiss() }                       // call it like a function
+        }
+    }
+}
+```
+
+`scenePhase` reports whether the app (or scene) is `.active`, `.inactive`, or
+`.background` — the hook for save-on-background work:
+
+```swift
+struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        MainView()
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { saveState() }
+            }
+    }
+}
+```
+
+<Callout type="rn">
+
+These replace a scattering of RN hooks and APIs with one uniform mechanism:
+
+| React Native | SwiftUI environment value |
+| --- | --- |
+| `useColorScheme()` | `\.colorScheme` |
+| `navigation.goBack()` | `\.dismiss` |
+| `Linking.openURL(url)` | `\.openURL` |
+| `AppState` `change` listener | `\.scenePhase` |
+| `useWindowDimensions()` (for breakpoints) | `\.horizontalSizeClass` |
+| `I18nManager` / locale | `\.locale` |
+
+You don't import or subscribe to anything — declare the property and read it.
+
+</Callout>
+
+<Callout type="note">
+`isEnabled` is read-only from a child's perspective: it reflects whether an ancestor
+called `.disabled(true)`. Reading it lets a custom control dim or ignore input to match
+the system's enabled state, exactly as built-in controls do.
+</Callout>
+
+## Setting values with `.environment`
+
+To change a built-in value for a subtree, apply `.environment(\.keyPath, value)`. It
+affects that view and everything below it; siblings and ancestors are untouched.
+
+```swift
+ContentView()
+    .environment(\.locale, Locale(identifier: "ja"))   // this subtree is Japanese
+    .environment(\.layoutDirection, .rightToLeft)
+```
+
+Many common values have a dedicated convenience modifier that's really just a typed
+wrapper over `.environment`:
+
+```swift
+VStack { … }
+    .dynamicTypeSize(.large ... .accessibility3)   // clamp the text-size range
+    .colorScheme(.dark)                            // force dark for this subtree
+    .disabled(isLoading)                           // sets \.isEnabled to false below
+```
+
+Setting happens at the point in the tree where you apply the modifier, so scope matters:
+wrap only the views that should see the override.
+
+<Callout type="rn">
+This is mounting a `<Context.Provider value={…}>` around a subtree. Everything inside reads
+the new value; everything outside keeps the old one. Nesting providers to override a value
+for one branch is exactly nesting `.environment` modifiers here.
+</Callout>
+
+## Custom environment values
+
+You can add your own values to the environment. Pre-iOS 17 this meant declaring an
+`EnvironmentKey` with a `defaultValue` and adding a computed property to
+`EnvironmentValues`. iOS 17 collapses all of that into the `@Entry` macro:
+
+```swift
+extension EnvironmentValues {
+    @Entry var theme: Theme = .system          // one line: key + default + accessor
+    @Entry var isPreviewMode = false
+}
+```
+
+That generates the backing key and the `\.theme` accessor. Set and read it like any
+built-in value:
+
+```swift
+RootView()
+    .environment(\.theme, .midnight)           // provide
+
+struct Badge: View {
+    @Environment(\.theme) private var theme    // consume
+    var body: some View { Text("•").foregroundStyle(theme.accentColor) }
+}
+```
+
+For an ergonomic API, pair it with a `View` extension so callers write a real modifier:
+
+```swift
+extension View {
+    func theme(_ theme: Theme) -> some View {
+        environment(\.theme, theme)
+    }
+}
+
+RootView().theme(.midnight)                    // reads like a first-class modifier
+```
+
+<Callout type="note">
+
+The old way still appears in pre-iOS 17 code and is what `@Entry` expands to:
+
+```swift
+private struct ThemeKey: EnvironmentKey {
+    static let defaultValue: Theme = .system
+}
+extension EnvironmentValues {
+    var theme: Theme {
+        get { self[ThemeKey.self] }
+        set { self[ThemeKey.self] = newValue }
+    }
+}
+```
+
+`@Entry` writes this boilerplate for you. Use it for all new code on iOS 17+.
+
+</Callout>
+
+<Callout type="rn">
+Defining a custom environment value is `createContext(defaultValue)`. The `defaultValue`
+is the value a reader gets when no ancestor has provided one — the same fallback you pass
+to `createContext`. The difference: you address it by a key path, not by importing a
+context object, so any file can read `\.theme` without importing where it was created.
+</Callout>
+
+## Injecting `@Observable` models
+
+The most common DI job is sharing a model object across many views. Create and own it at
+the root with `@State`, inject it by *value* with `.environment(model)`, then read it
+anywhere below with `@Environment(Model.self)` — keyed by the model's **type**, so there's
+no key path and no context object to declare.
+
+```swift
+@main
+struct MyApp: App {
+    @State private var store = TaskStore()      // own it at the app root
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environment(store)             // inject by type
+        }
+    }
+}
+
+struct DeepChild: View {
+    @Environment(TaskStore.self) private var store      // read by type
+    var body: some View { Text("\(store.tasks.count) tasks") }
+}
+```
+
+Because the model is `@Observable`, observation still flows through the environment:
+`DeepChild` re-renders only when the specific properties it reads change. To get a
+two-way `$` binding into an environment model (for a `TextField` or `Toggle`), rebind it
+locally with `@Bindable` inside `body`:
+
+```swift
+struct EditView: View {
+    @Environment(TaskStore.self) private var store
+
+    var body: some View {
+        @Bindable var store = store                     // local bindable shadow
+        TextField("Filter", text: $store.filterText)
+    }
+}
+```
+
+The mechanics of `@Observable`, `@State` ownership, and `@Bindable` live in
+[State](/state); where to place the injection in your `App` and `Scene` hierarchy is
+covered in [App Structure & Lifecycle](/app-structure).
+
+<Callout type="rn">
+This is a Context-provided store — `<StoreContext.Provider value={store}>` at the root,
+`useContext(StoreContext)` in a leaf — but keyed by the *type* `TaskStore.self` instead of
+a context object you import. You get Zustand-style per-property re-render granularity for
+free, without writing selectors.
+</Callout>
+
+## Legacy: `@EnvironmentObject` + `ObservableObject`
+
+Before the Observation framework, shared models conformed to `ObservableObject` with
+`@Published` properties, were injected with `.environmentObject(_:)`, and read with the
+`@EnvironmentObject` wrapper. You'll still meet this in older codebases and tutorials.
+
+```swift
+// Pre-iOS 17 style:
+class TaskStore: ObservableObject {
+    @Published var tasks: [Task] = []
+}
+
+ContentView()
+    .environmentObject(store)               // inject (no type argument)
+
+struct OldChild: View {
+    @EnvironmentObject var store: TaskStore // read
+    var body: some View { Text("\(store.tasks.count)") }
+}
+```
+
+The modern mapping: `ObservableObject` + `@Published` → `@Observable` (drop the
+`@Published`s), `.environmentObject(store)` → `.environment(store)`, and
+`@EnvironmentObject var store` → `@Environment(TaskStore.self) private var store`. Beyond
+less boilerplate, observation becomes per-property instead of whole-object, so dependent
+views re-render far less. Prefer `@Observable` for all new code.
+
+<Callout type="warn">
+Don't mix the two on the same object. An `@Observable` class must be injected with
+`.environment(_:)` and read with `@Environment(_:)`; an `ObservableObject` uses
+`.environmentObject(_:)` and `@EnvironmentObject`. Crossing the wires fails to compile or
+silently doesn't observe.
+</Callout>
+
+## `PreferenceKey` — sending data back up
+
+The environment only flows downward. When a *child* needs to report a value to an
+*ancestor* — its measured size, a scroll offset, a title it wants the container to show —
+you use a **preference**. A child sets a value with `.preference(key:value:)`; an ancestor
+reads the merged result with `.onPreferenceChange`. This is the reverse direction of the
+environment.
+
+Define a key by conforming to `PreferenceKey`: a `defaultValue` and a `reduce` function
+that merges values from multiple children into one.
+
+```swift
+struct WidthKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())          // merge: take the widest child
+    }
+}
+```
+
+A child publishes its measured width (read via a `GeometryReader` in a background), and
+the parent observes the reduced value:
+
+```swift
+struct MeasuredRow: View {
+    @State private var widest: CGFloat = 0
+
+    var body: some View {
+        VStack {
+            ForEach(labels, id: \.self) { label in
+                Text(label)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear.preference(key: WidthKey.self,
+                                                   value: geo.size.width)   // child → up
+                        }
+                    )
+            }
+        }
+        .onPreferenceChange(WidthKey.self) { widest = $0 }   // parent reads merged value
+    }
+}
+```
+
+For position-aware values (a child's frame relative to a coordinate space) the same
+pattern uses `.anchorPreference(key:value:transform:)` to publish an `Anchor`, which the
+parent resolves against a `GeometryProxy` — the standard way to draw an overlay aligned to
+a deeply nested child.
+
+<Callout type="rn">
+`PreferenceKey` is "lifting state up" plus a callback prop, but automatic across the whole
+subtree. The `reduce` function is the merge step you'd write by hand when several children
+report the same kind of value — there's no RN built-in for it; you'd thread `onLayout`
+callbacks manually. Most app code never defines a `PreferenceKey`; it's a layout-plumbing
+tool you'll mostly *consume* through built-ins like `navigationTitle`.
+</Callout>
+
+## Environment vs props vs singletons
+
+Three ways to get a value to a view — pick by distance and scope.
+
+| Approach | Use when | React analog |
+| --- | --- | --- |
+| Explicit init parameter (`let`/`@Binding`) | The value is local — a parent hands it to a direct child | A prop |
+| Environment (`@Environment`) | The value is shared by many views across distance | Context |
+| Global singleton (`static let shared`) | Truly app-wide, stateless service with no view dependency | A module-level export |
+
+Default to **explicit props** for parent-to-child data: it's visible in the type signature
+and easy to trace. Promote to the **environment** only when passing by hand gets tedious —
+typically an `@Observable` store read several layers down, or system values you don't own.
+Reserve **singletons** for stateless services (a logger, a configured API client) that
+don't need SwiftUI observation; for anything a view should re-render on, use the
+environment so SwiftUI tracks the dependency.
+
+<Callout type="warn" title="Missing environment object crashes at runtime">
+
+Reading an object that was never injected is a **fatal runtime error**, not a compile
+error:
+
+```swift
+@Environment(TaskStore.self) private var store   // crashes if no ancestor injected it
+```
+
+The compiler can't verify an ancestor called `.environment(store)`. Inject at the root,
+and in Xcode Previews supply the object too — `#Preview { ContentView().environment(TaskStore()) }`
+— or the preview will crash. Optional reads (`@Environment(TaskStore.self) private var store: TaskStore?`)
+return `nil` instead of crashing when you genuinely want a graceful absence.
+
+</Callout>
+
+<Callout type="tip">
+Inject as high as the value is actually needed, not higher. An object placed on the whole
+`WindowGroup` is visible everywhere — convenient, but it widens the surface where a missing
+or wrong instance can bite. Scope each injection to the smallest subtree that uses it.
+</Callout>

@@ -1,0 +1,564 @@
+---
+title: "Testing"
+description: "Swift Testing's @Test/#expect, parameterized suites, async and error tests, legacy XCTest, UI tests, Previews, and a lean strategy."
+eyebrow: "Production"
+---
+
+Apple shipped a brand-new testing framework with Xcode 16 — confusingly named **Swift Testing**
+— that replaces XCTest's assertion soup with two macros and ordinary Swift functions. It's the
+default for new tests and runs side by side with XCTest, so you migrate at your own pace. This
+page leads with Swift Testing, then covers the XCTest you'll still meet in older code, UI
+testing, Xcode Previews as a development tool, and a pragmatic strategy for a small team.
+
+## Swift Testing — `@Test`, `#expect`, `#require`
+
+A test is a function marked `@Test`. No subclass, no method-name prefix, no `XCTAssert`. You
+assert with `#expect`, a macro that captures the *expression* you wrote and prints both sides on
+failure:
+
+```swift
+import Testing
+@testable import MyApp
+
+@Test func cartTotalsLineItems() {
+    let cart = Cart(items: [.init(price: 3), .init(price: 7)])
+    #expect(cart.total == 10)
+}
+
+@Test("Empty cart is free") func emptyCartIsFree() {
+    #expect(Cart(items: []).total == 0)
+}
+```
+
+The first argument to `@Test` is an optional display name shown in the test navigator — handy
+when the function name is terse. `#expect` takes any boolean expression. When it fails, the
+macro expands the expression and reports the actual operand values, so a failed
+`#expect(cart.total == 10)` tells you `cart.total` was `9`, not just "assertion failed":
+
+```text
+✘ Expectation failed: (cart.total → 9) == 10
+```
+
+`#require` is `#expect`'s stricter sibling: it **stops the test** on failure instead of
+recording and continuing, and it can unwrap optionals like a throwing `guard let`. Use it when
+the rest of the test can't run without this value:
+
+```swift
+@Test func decodesUser() throws {
+    let user = try #require(try? JSONDecoder().decode(User.self, from: data))
+    #expect(user.name == "Ada")   // only runs if the unwrap succeeded
+}
+```
+
+`#require` throws on failure, so its enclosing test function is `throws`. A failed `#require`
+unwinds the test immediately — no cascade of follow-on failures from a `nil` you kept using.
+
+<Callout type="rn">
+
+`#expect` is Jest's `expect`, but you write a plain Swift comparison instead of a matcher
+chain:
+
+```jsx
+expect(cart.total).toBe(10)
+expect(cart.items).toHaveLength(2)
+```
+
+In Swift it's `#expect(cart.total == 10)` and `#expect(cart.items.count == 2)` — same intent,
+no matcher vocabulary to memorize, and the macro prints the operands on failure the way Jest's
+matchers do. `#require` is roughly `expect(...).not.toBeNull()` *combined with* an early bail —
+it both unwraps and stops the test.
+
+</Callout>
+
+## Suites and parameterized tests
+
+A `@Suite` groups related tests. You can use a plain `struct`, `class`, or `enum` with no
+annotation and Swift Testing will treat it as an implicit suite, but `@Suite` lets you name it
+and attach traits. A fresh instance of the suite type is created **for each test**, so stored
+properties are your per-test setup — no shared mutable state leaking between tests:
+
+```swift
+@Suite("Cart") struct CartTests {
+    let cart = Cart(items: [.init(price: 3), .init(price: 7)])   // fresh per test
+
+    @Test func totals()  { #expect(cart.total == 10) }
+    @Test func count()   { #expect(cart.items.count == 2) }
+}
+```
+
+Parameterized tests run the same body over many inputs, and each input is reported as a
+**separate** test you can re-run individually. Pass a collection to `@Test(arguments:)`; the
+function takes one parameter per element:
+
+```swift
+@Test(arguments: [
+    ("user@example.com", true),
+    ("nope",            false),
+    ("a@b.co",          true),
+])
+func validatesEmail(_ input: String, _ expected: Bool) {
+    #expect(Email.isValid(input) == expected)
+}
+```
+
+Pass two collections to test the cross product (every combination), or `zip` them to pair
+elementwise:
+
+```swift
+@Test(arguments: [1, 2, 3], ["a", "b"])      // 6 cases: the full grid
+func grid(_ number: Int, _ letter: String) { … }
+
+@Test(arguments: zip([1, 2, 3], ["a", "b", "c"]))   // 3 paired cases
+func paired(_ number: Int, _ letter: String) { … }
+```
+
+<Callout type="rn">
+
+`@Test(arguments:)` is `it.each` / `test.each`:
+
+```jsx
+test.each([
+  ["user@example.com", true],
+  ["nope", false],
+])("validates %s", (input, expected) => {
+  expect(Email.isValid(input)).toBe(expected)
+})
+```
+
+The upgrade over Jest: each argument becomes an independently re-runnable test in Xcode, so when
+one case fails you re-run *just that case* instead of the whole table.
+
+</Callout>
+
+## Traits — tags, disabling, conditions, time limits
+
+Traits are arguments on `@Test` or `@Suite` that control how and whether a test runs. The common
+ones:
+
+```swift
+@Test(.disabled("flaky on CI — FB12345"))
+func flakyUpload() { … }
+
+@Test(.enabled(if: AppConfig.featureFlags.contains(.newCheckout)))
+func newCheckoutFlow() { … }
+
+@Test(.timeLimit(.minutes(1)))          // fails if it runs longer
+func importsLargeFile() { … }
+
+@Test(.bug("https://github.com/acme/app/issues/42", "Crash on empty name"))
+func handlesEmptyName() { … }
+```
+
+**Tags** let you run cross-cutting groups regardless of which suite a test lives in. You declare
+tags as static members of an extension on `Tag`, then attach them with `.tags(...)`:
+
+```swift
+extension Tag {
+    @Tag static var networking: Self
+    @Tag static var critical: Self
+}
+
+@Test(.tags(.networking, .critical))
+func fetchRetriesOnTimeout() async throws { … }
+
+@Suite(.tags(.networking))               // applies to every test in the suite
+struct APIClientTests { … }
+```
+
+Then run only tagged tests from the test plan or the command line. Tags on a suite cascade to
+all its tests, and a test can carry several.
+
+<Callout type="note">
+
+`.timeLimit` granularity is coarse — it accepts `.minutes(_:)`, not arbitrary seconds, and is
+meant to catch hangs, not assert tight performance. For real performance measurement use a
+benchmark or XCTest's `measure { }` (below).
+
+</Callout>
+
+<Callout type="rn">
+
+`.disabled(...)` is `test.skip`, `.enabled(if:)` is a runtime `test.skipIf(...)`, and `.tags`
+maps to Jest's tag/grep filtering or Vitest's `test.concurrent`-style annotations. Tags are
+closest to a custom `testPathIgnorePatterns` or a `--grep` label — a cross-file way to slice your
+suite that doesn't depend on file layout.
+
+</Callout>
+
+## Async and error tests
+
+An `async` test is just an `async` function — `await` inside it directly, no expectation
+plumbing for the suspension. Combine with `throws` to use `try`:
+
+```swift
+@Test func fetchesUser() async throws {
+    let user = try await APIClient.live.user(id: 1)
+    #expect(user.name == "Ada")
+}
+```
+
+To assert that code **throws**, use `#expect(throws:)`. You can match any error, a specific
+error type, or an exact error value:
+
+```swift
+#expect(throws: (any Error).self) {        // throws something
+    try parse(badInput)
+}
+
+#expect(throws: ValidationError.self) {    // throws this type
+    try User(email: "no-at-sign")
+}
+
+#expect(throws: NetworkError.noData) {     // throws this exact Equatable case
+    try decode(emptyData)
+}
+```
+
+To assert code does **not** throw, just call it with `try` in the test body — an uncaught throw
+fails the test. For richer inspection, `#require(throws:)` returns the thrown error so you can
+assert on its payload:
+
+```swift
+let error = try #require(throws: ValidationError.self) {
+    try User(email: "no-at-sign")
+}
+#expect(error.field == "email")
+```
+
+For callbacks, delegates, and notifications that fire some number of times, use
+`confirmation`. It hands you a function you call each time the event happens, and verifies the
+count when the closure returns:
+
+```swift
+@Test func notifiesOnceWhenSaved() async {
+    await confirmation("save fires once") { saved in
+        let store = Store(onSave: { saved() })
+        await store.save(item)
+    }
+}
+
+@Test func emitsThreeProgressEvents() async {
+    await confirmation(expectedCount: 3) { progressed in
+        await download(onProgress: { _ in progressed() })
+    }
+}
+```
+
+If the confirmation is called the wrong number of times (default `expectedCount` is `1`), the
+test fails. Use `expectedCount: 0` to assert an event *never* fires.
+
+<Callout type="rn">
+
+`#expect(throws:)` is `expect(() => fn()).toThrow(SomeError)`, and the async test shape is the
+same `async`/`await` you already write. `confirmation` is the Swift answer to Jest's
+`expect(mockFn).toHaveBeenCalledTimes(3)` or `done(...)` callbacks — but instead of trailing the
+test with an assertion, you scope the expected calls to a closure and Swift checks the count when
+the scope exits.
+
+</Callout>
+
+## XCTest — the legacy you'll still meet
+
+Every project older than Xcode 16, and a lot of newer ones, runs on **XCTest**. You subclass
+`XCTestCase`; test methods must start with `test` and take no arguments. Assertions are global
+`XCTAssert*` functions:
+
+```swift
+import XCTest
+@testable import MyApp
+
+final class CartTests: XCTestCase {
+    var cart: Cart!
+
+    override func setUp() {
+        super.setUp()
+        cart = Cart(items: [.init(price: 3), .init(price: 7)])
+    }
+
+    override func tearDown() {
+        cart = nil
+        super.tearDown()
+    }
+
+    func testTotal() {
+        XCTAssertEqual(cart.total, 10)
+        XCTAssertTrue(cart.total > 0)
+        XCTAssertNil(cart.coupon)
+        XCTAssertFalse(cart.isEmpty)
+    }
+}
+```
+
+`setUp` / `tearDown` run before and after **each** test method (the instance is reused across
+methods, unlike a Swift Testing suite's fresh-per-test instance — a common source of shared-state
+bugs). Async XCTest methods are `async throws`, and you assert throwing with
+`XCTAssertThrowsError`:
+
+```swift
+func testFetch() async throws {
+    let user = try await APIClient.live.user(id: 1)
+    XCTAssertEqual(user.name, "Ada")
+}
+
+func testRejectsBadEmail() {
+    XCTAssertThrowsError(try User(email: "nope")) { error in
+        XCTAssertEqual(error as? ValidationError, .badEmail)
+    }
+}
+```
+
+For old-style async callbacks, XCTest uses `XCTestExpectation` and `wait(for:timeout:)`.
+Performance tests wrap the code under test in `measure { }`, which runs the block several times
+and records wall-clock time against a baseline:
+
+```swift
+func testParsePerformance() {
+    let data = makeLargePayload()
+    measure {
+        _ = try? parse(data)
+    }
+}
+```
+
+| Concept           | Swift Testing                    | XCTest                          |
+| ----------------- | -------------------------------- | ------------------------------- |
+| Test unit         | `@Test func`                     | `func testX()` in `XCTestCase`  |
+| Grouping          | `@Suite` (any type)              | `XCTestCase` subclass           |
+| Assert            | `#expect(_:)`                    | `XCTAssertEqual`, `XCTAssertTrue`, … |
+| Unwrap / stop     | `#require(_:)`                   | `XCTUnwrap`, `XCTFail`          |
+| Per-test setup    | stored property (fresh instance) | `setUp` / `tearDown`            |
+| Parameterized     | `@Test(arguments:)`              | manual loop                     |
+| Throws            | `#expect(throws:)`               | `XCTAssertThrowsError`          |
+| Skip              | `.disabled` / `.enabled(if:)`    | `XCTSkip` / `XCTSkipIf`         |
+| Performance       | —                                | `measure { }`                   |
+
+<Callout type="rn">
+
+XCTest is the older `Mocha`/`Jasmine`-style world: a class with setup/teardown lifecycle hooks
+and `assert.equal`-flavored functions, where the test runner discovers methods by the `test`
+prefix. Swift Testing is the modern `Jest`/`Vitest` rewrite — macros, parameterization, tags —
+that the ecosystem is moving to. Expect to read both for years.
+
+</Callout>
+
+## Designing for testability
+
+The single biggest lever on testability isn't a framework feature — it's **dependency
+injection through protocols**. Define a service as a protocol, depend on the protocol, and inject
+a fake in tests so no test ever hits the real network or disk:
+
+```swift
+protocol UserService: Sendable {
+    func user(id: Int) async throws -> User
+}
+
+struct LiveUserService: UserService {        // real implementation
+    func user(id: Int) async throws -> User { … }
+}
+
+struct StubUserService: UserService {        // test fake — deterministic
+    var result: Result<User, Error>
+    func user(id: Int) async throws -> User { try result.get() }
+}
+```
+
+Now the view model takes the protocol, not the concrete type, and the test wires in the stub:
+
+```swift
+@Test func showsErrorWhenFetchFails() async {
+    let vm = ProfileViewModel(
+        service: StubUserService(result: .failure(NetworkError.noData))
+    )
+    await vm.load()
+    #expect(vm.errorMessage != nil)
+}
+```
+
+This is the whole game: code that depends on abstractions is trivially testable; code that news
+up its dependencies inline is not. See [App Architecture](/architecture) for structuring these
+service boundaries across a real app.
+
+The other enabler is **`@testable import`**. A normal `import MyApp` only sees `public` API; mark
+it `@testable` and the test target can also reach `internal` declarations — which is most of your
+app, since `internal` is Swift's default access level. You keep types `internal` (not forced to
+`public`) and still test them:
+
+```swift
+@testable import MyApp   // test target now sees internal types and members
+```
+
+`@testable` does **not** expose `private` or `fileprivate` members — those stay invisible, by
+design. See [Access Control](/access-control) for what each level exposes and why you rarely need
+`public` just to test something.
+
+<Callout type="rn">
+
+Protocol injection is exactly your `jest.mock('./api')` or passing a fake client through props —
+swap the real dependency for a controllable double. The difference is the compiler enforces the
+seam: a `StubUserService` *must* satisfy the `UserService` protocol, so your fake can never drift
+out of sync with the real interface the way a hand-written Jest mock silently can.
+
+</Callout>
+
+## UI testing with XCUITest
+
+UI tests drive your app as a black box through the accessibility layer — there's no Swift
+Testing equivalent yet, so this is still XCTest. You launch the app with `XCUIApplication()`,
+query elements by type and identifier, and synthesize taps and text input:
+
+```swift
+import XCTest
+
+final class CheckoutUITests: XCTestCase {
+    func testCanCompletePurchase() {
+        let app = XCUIApplication()
+        app.launch()
+
+        app.buttons["Add to Cart"].tap()
+        app.tabBars.buttons["Cart"].tap()
+        app.buttons["Checkout"].tap()
+
+        let confirmation = app.staticTexts["Order confirmed"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+    }
+}
+```
+
+Queries chain by element type (`buttons`, `staticTexts`, `textFields`, `cells`, `switches`) and
+subscript by the element's accessibility label or identifier. `waitForExistence(timeout:)` is
+how you handle async UI — never sleep. To get stable identifiers, set
+`.accessibilityIdentifier("Checkout")` on your SwiftUI views, which also improves real
+accessibility (see [Accessibility](/accessibility)).
+
+The key to *reliable* UI tests is feeding the app a known state. `launchArguments` and
+`launchEnvironment` pass flags the app reads at startup to bypass login, seed fixtures, or point
+at a mock server:
+
+```swift
+let app = XCUIApplication()
+app.launchArguments = ["-uiTesting", "-skipOnboarding"]
+app.launchEnvironment = ["API_BASE_URL": "http://localhost:8080"]
+app.launch()
+
+// In the app's startup code:
+if CommandLine.arguments.contains("-uiTesting") {
+    useInMemoryStore()
+}
+```
+
+<Callout type="warn" title="UI tests are slow and brittle">
+
+XCUITest spins up the full app in a separate process and waits on real animations and layout. A
+suite of dozens runs in minutes, not milliseconds, and breaks on UI tweaks. Keep them to a thin
+layer of critical end-to-end flows — login, checkout, the one path that must never break — and
+push everything else down to fast unit tests.
+
+</Callout>
+
+<Callout type="rn">
+
+`XCUIApplication` is Detox or Maestro: launch the app, find elements by accessibility id, tap and
+assert. `app.buttons["Save"].tap()` is `element(by.id('Save')).tap()`. `waitForExistence` is
+Detox's `waitFor(...).toBeVisible().withTimeout(...)`, and `launchArguments` /
+`launchEnvironment` are your `device.launchApp({ launchArgs })` for injecting test state. Same
+tradeoff as in RN: invaluable for a few smoke flows, a maintenance sink if you test everything
+through them.
+
+</Callout>
+
+## Xcode Previews as a development and test tool
+
+`#Preview` renders a SwiftUI view live in the canvas — your fastest feedback loop, no simulator
+boot, no navigating to the screen. It's not an automated test, but it *is* how you visually
+verify states and catch layout regressions while you build:
+
+```swift
+#Preview {
+    ProfileView(user: .preview)
+}
+```
+
+Declare several previews to see multiple states at once. Name them so the canvas labels each:
+
+```swift
+#Preview("Loaded") {
+    ProfileView(user: .preview)
+}
+
+#Preview("Empty") {
+    ProfileView(user: nil)
+}
+
+#Preview("Error") {
+    ProfileView(user: nil, error: .noData)
+}
+```
+
+Traits configure the preview environment — a fixed layout size, a color scheme, sample data —
+and the parameterized form varies a view over an array of inputs, rendering one preview per
+element (the testing parallel to `@Test(arguments:)`):
+
+```swift
+#Preview("Dark", traits: .fixedLayout(width: 320, height: 200)) {
+    ProfileView(user: .preview)
+        .preferredColorScheme(.dark)
+}
+
+#Preview(traits: .sizeThatFitsLayout) {
+    BadgeView(count: 9)
+}
+```
+
+Inject preview-only fixtures through the same protocol seams you use for tests — a
+`StubUserService` makes the preview deterministic and offline. The discipline that makes a view
+previewable (no hard-wired singletons, state passed in) is the same discipline that makes it
+testable.
+
+<Callout type="rn">
+
+`#Preview` is Storybook, baked into the compiler. A `#Preview` block is a story; multiple named
+previews are your stories for loading / empty / error states; trait modifiers
+(`.preferredColorScheme(.dark)`, fixed layout) are Storybook decorators and viewport addons. The
+win over Storybook: zero setup, hot-reloads from the same source file, and renders the real
+component with real SwiftUI layout instead of a web approximation.
+
+</Callout>
+
+## A pragmatic testing strategy for a small team
+
+Tests are an investment, and a small team should spend that budget where it pays. The priority
+order that holds up in practice:
+
+- **Test pure logic and models heavily.** Pricing, validation, parsing, reducers, date math,
+  state machines — fast, deterministic, no I/O, high bug density. This is where unit tests earn
+  their keep. Aim for thorough coverage here.
+- **Test view models / logic layers with injected fakes.** The branch into error state, the
+  retry, the empty-vs-loaded transition. Mock the service, assert the published state. Cheap and
+  high-signal once you've built for testability.
+- **Smoke-test a handful of critical end-to-end flows** with XCUITest — login, purchase, the
+  flow that loses money if it breaks. A few, not hundreds.
+- **Lean on `#Preview` for visual states** instead of writing snapshot tests for every layout.
+  Previews catch the same regressions during development at zero runtime cost.
+
+What to *skip* without guilt at small scale: exhaustive UI tests for every screen, snapshot tests
+that break on every pixel nudge, tests for trivial getters or framework glue, and chasing a
+coverage percentage. Coverage measures lines executed, not bugs caught.
+
+<Callout type="tip">
+
+Write the test that would have caught the last bug you shipped. Regression tests pinned to real
+incidents are worth more than aspirational coverage of code that's never broken. When a bug
+escapes to production, the fix PR should include a failing-then-passing test for it — that's the
+highest-ROI test you'll ever write.
+
+</Callout>
+
+<Callout type="rn">
+
+This is the same testing pyramid you'd run in an RN app: a broad base of Jest unit tests for
+logic and reducers, a middle layer of React Native Testing Library tests for components with
+mocked data, and a thin cap of Detox/Maestro E2E for the must-not-break flows — with Storybook
+(here, Previews) covering visual states during development. The framework names change; the
+budget allocation doesn't.
+
+</Callout>

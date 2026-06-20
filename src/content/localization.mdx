@@ -1,0 +1,404 @@
+---
+title: "Localization & Formatting"
+description: "String Catalogs, automatic Text localization, and the modern .formatted() API for dates, numbers, currency, and right-to-left layout."
+eyebrow: "Production"
+---
+
+Localization on Apple platforms is less about libraries and more about conventions the
+SDK already knows. In React Native you bolt on `i18next` or `react-intl`, manage JSON
+catalogs by hand, and reach for `Intl.NumberFormat` to format values. SwiftUI inverts
+this: `Text` localizes on its own, Xcode extracts your strings automatically into a
+**String Catalog**, and Foundation's `.formatted()` API produces locale-correct dates,
+numbers, currency, and lists with no third-party code. This page covers the modern
+Xcode 15+/iOS 17 workflow.
+
+## String Catalogs (.xcstrings)
+
+A **String Catalog** (`Localizable.xcstrings`, introduced in Xcode 15) is the modern
+replacement for the old `.strings` and `.stringsdict` files. It's a single JSON-backed
+file, edited in a spreadsheet-like UI, that holds every translatable string, its
+translations per language, plural rules, and per-device variations.
+
+The defining feature: **strings are extracted automatically**. You don't maintain the
+catalog by hand. Every `Text("…")`, `String(localized:)`, and `LocalizedStringKey` in
+your source becomes a key. On each build, Xcode scans your code and merges new keys into
+the catalog, marks unused ones as stale, and flags untranslated entries — so the catalog
+stays in sync with the code without a manual sync step.
+
+Add one via **File ▸ New ▸ File ▸ String Catalog**, then add languages with the **+**
+button in the editor. To enable a string for translation that the scanner can't see (a
+raw `String`), wrap it so it produces a localized key (next sections).
+
+<Callout type="rn">
+
+In React Native you create and hand-maintain JSON resource files:
+
+```json
+// en.json
+{ "save": "Save", "greeting": "Hi, {{name}}" }
+```
+
+A String Catalog is that JSON file — except Xcode *generates and updates the keys for
+you* by scanning source, so you never add an entry manually or let a key drift out of
+sync. The "key" is just your default-language string.
+
+</Callout>
+
+## Text auto-localizes
+
+This is the part that surprises RN developers most: a string **literal** passed to
+`Text` is localized automatically. `Text("Save")` doesn't take a `String` — it takes a
+`LocalizedStringKey`, and string literals convert to one implicitly. So `"Save"` is used
+as a lookup key in the String Catalog, and the translated value is rendered.
+
+```swift
+Text("Save")                       // looks up "Save" in the catalog — localized
+Text("Hello, \(name)")             // interpolation works: key is "Hello, %@"
+```
+
+Interpolation is supported: the literal `"Hello, \(name)"` becomes the format key
+`"Hello, %@"`, and SwiftUI substitutes the value at render — correctly even for
+right-to-left languages, where the argument order may flip.
+
+The trap: a `String` **variable** is *not* localized. Passing a variable selects a
+different initializer (`init(_:)` for `StringProtocol`) that renders the text verbatim —
+no catalog lookup.
+
+```swift
+let label = "Save"
+Text(label)                        // NOT localized — rendered as-is
+Text(LocalizedStringKey(label))    // localized — explicit key conversion
+Text(verbatim: "v2.4.1")           // explicitly opt OUT of localization (build IDs, etc.)
+```
+
+To localize a value that lives in a variable, either wrap it in `LocalizedStringKey`, or
+produce a localized `String` yourself with `String(localized:)` or
+`LocalizedStringResource` (below).
+
+<Callout type="warn" title="Literal vs variable is the whole game">
+`Text("Save")` localizes; `Text(someString)` does not. The difference is which
+initializer the compiler picks based on the argument type — a literal becomes a
+`LocalizedStringKey`, a variable stays a plain `String`. If a label "won't translate,"
+this is almost always why.
+</Callout>
+
+<Callout type="rn">
+
+In React Native every translation is an explicit function call:
+
+```jsx
+<Text>{t("save")}</Text>
+<Text>{t("greeting", { name })}</Text>
+```
+
+In SwiftUI `Text("Save")` *is* the call — the literal is the key and the lookup is
+implicit. Use `Text(verbatim:)` for the rare string you never want translated, the way
+you'd just write a bare JS string instead of calling `t()`.
+
+</Callout>
+
+## String(localized:) & LocalizedStringResource
+
+Outside a `Text` view — in a view model, a service, or anywhere you need a real
+localized `String` — use `String(localized:)`. It performs the catalog lookup and
+returns a plain `String`. Pass a `comment:` to give translators context; that note ships
+into the catalog alongside the key.
+
+```swift
+let title = String(localized: "Save", comment: "Button on the editor toolbar")
+
+// Interpolation builds the format key automatically:
+let greeting = String(localized: "Hello, \(name)")   // key: "Hello, %@"
+
+// Disambiguate two identical source strings with different meanings:
+let openVerb = String(localized: "Open", comment: "Verb — open a file")
+let openAdj  = String(localized: "Open", comment: "Adjective — store is open")
+```
+
+When you need to *carry around* a localizable value without resolving it yet — a model
+property, an API you pass strings into — use **`LocalizedStringResource`**. It's a
+deferred localized string: it stores the key and resolves to the current locale only when
+displayed. `Text` accepts one directly.
+
+```swift
+struct MenuItem {
+    let title: LocalizedStringResource     // stays unresolved until shown
+}
+
+let item = MenuItem(title: "Settings")     // string literal → resource
+Text(item.title)                           // resolves now, in the current locale
+```
+
+<Callout type="rn">
+`String(localized:)` is your `t("key")` — call it anywhere to get a translated string,
+including from non-UI code. `LocalizedStringResource` has no JS equivalent: it's a
+*lazy* translation token you store and resolve later, instead of resolving immediately
+the way `t()` does. The `comment:` argument is the per-string translator note many i18n
+setups bolt on with a separate `_comment` field.
+</Callout>
+
+## Pluralization & device variations
+
+The old `.stringsdict` plural file is gone — pluralization lives **inside the String
+Catalog**. Select a string, choose **Vary by Plural**, and the editor gives you the CLDR
+plural categories (`zero`, `one`, `two`, `few`, `many`, `other`) for each language. The
+right form is chosen at runtime from the interpolated count. Your code stays a single
+line:
+
+```swift
+Text("\(count) items")             // one entry, varies by plural in the catalog
+```
+
+In the catalog this produces a key like `"%lld items"`, and you fill in `one` → `"%lld
+item"`, `other` → `"%lld items"`. Languages with more plural forms (Arabic, Russian,
+Polish) get the full set of slots — and the SDK applies the correct CLDR rule per
+language, which is exactly the part hand-rolled pluralization gets wrong.
+
+You can likewise **Vary by Device** to give an iPhone, iPad, Mac, or Apple Watch a
+different translation of the same key (e.g. "Tap" on iPhone, "Click" on Mac) — again
+without branching in code.
+
+<Callout type="rn">
+
+In `i18next` you key plurals manually and pass a `count`:
+
+```json
+{ "items_one": "{{count}} item", "items_other": "{{count}} items" }
+```
+
+```jsx
+t("items", { count })
+```
+
+The String Catalog does the same thing, but the plural *categories per language* are
+built in and chosen by CLDR rules — you don't enumerate `_one`/`_other` keys or worry
+that a language has six forms. One source line, the catalog handles the rest.
+
+</Callout>
+
+## Locale & @Environment(\.locale)
+
+The current locale flows through the environment. Read it with
+`@Environment(\.locale)` to make formatting decisions, and override it on a subtree to
+preview or force a specific language/region.
+
+```swift
+struct PriceLabel: View {
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        Text(amount, format: .currency(code: "USD"))   // formats per `locale`
+    }
+}
+
+// Force a locale on a subtree (great for previews and testing):
+ContentView()
+    .environment(\.locale, Locale(identifier: "fr_FR"))
+```
+
+`.formatted()` and `Text`'s format-based initializers read this locale automatically, so
+overriding `\.locale` re-renders dates, numbers, and currency in the chosen region
+without touching the call sites.
+
+<Callout type="rn">
+`@Environment(\.locale)` is your `i18n.language` plus the device region, delivered
+through the view tree instead of a context provider. Setting `.environment(\.locale, …)`
+is like wrapping a subtree in an `I18nextProvider` with a fixed language — handy for
+previews and snapshot tests.
+</Callout>
+
+## The .formatted() API
+
+Foundation's `.formatted()` is the modern, locale-aware formatting layer — it replaces
+the old `DateFormatter`/`NumberFormatter` objects you'd allocate and cache. You call it
+directly on a value and pass a **format style** that you build fluently. `Text` also has
+format-based initializers so the formatting re-runs when the locale changes.
+
+### Dates
+
+`Date.FormatStyle` is composed by chaining the components you want. Only the parts you
+name appear, in locale-correct order:
+
+```swift
+let now = Date()
+
+now.formatted()                                       // "6/20/2026, 4:30 PM" (locale default)
+now.formatted(date: .abbreviated, time: .omitted)     // "Jun 20, 2026"
+now.formatted(.dateTime.year().month().day())         // "Jun 20, 2026" — fluent components
+now.formatted(.dateTime.hour().minute())              // "4:30 PM"
+now.formatted(.iso8601)                               // "2026-06-20T16:30:00Z" — fixed, not localized
+
+// In a view, prefer the format initializer so it re-renders on locale change:
+Text(now, format: .dateTime.year().month().day())
+Text(now, style: .relative)                           // "2 hours ago" — auto-updating
+```
+
+### Numbers & currency
+
+Numeric format styles cover plain numbers, currency, and percentages, each
+locale-formatted (grouping separators, decimal marks, currency symbol placement):
+
+```swift
+let price = 1299.5
+
+price.formatted()                                     // "1,299.5"
+price.formatted(.number.precision(.fractionLength(2)))// "1,299.50"
+price.formatted(.currency(code: "USD"))               // "$1,299.50" (symbol/position per locale)
+(0.812).formatted(.percent)                           // "81.2%"
+1_000_000.formatted(.number.notation(.compactName))   // "1M"
+
+Text(price, format: .currency(code: "USD"))
+```
+
+The currency style places the symbol and groups digits according to the current locale —
+`"$1,299.50"` in `en_US` becomes `"1 299,50 $US"` in `fr_FR` with the same call.
+
+### Measurements & units
+
+`Measurement` carries a value *and* a unit; formatting converts and labels it for the
+locale (metric vs. imperial), so you don't hardcode "km" or "mi":
+
+```swift
+let distance = Measurement(value: 5, unit: UnitLength.kilometers)
+distance.formatted()                                  // "5 km" (or "3.1 mi" in a US locale)
+distance.formatted(.measurement(width: .wide))        // "5 kilometers"
+```
+
+<Callout type="rn">
+
+`.formatted()` is `Intl.NumberFormat` / `Intl.DateTimeFormat`, but value-first and
+strongly typed:
+
+```jsx
+new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(1299.5)
+new Intl.DateTimeFormat("en-US", { dateStyle: "medium" }).format(new Date())
+```
+
+become `price.formatted(.currency(code: "USD"))` and
+`now.formatted(date: .abbreviated, time: .omitted)`. There's no formatter object to
+construct, cache, or pass a locale into — the locale comes from
+`@Environment(\.locale)`, and the styles are checked at compile time.
+
+</Callout>
+
+<Callout type="tip">
+The old `DateFormatter`/`NumberFormatter` are expensive to allocate, so you cached them.
+`.formatted()` has no such cost — call it inline wherever you need it. Use `Text(value,
+format:)` over a pre-formatted `String` so the output re-renders automatically when the
+locale changes.
+</Callout>
+
+## Lists & relative dates
+
+To join values into a grammatical list, use the **list** format style — it inserts the
+right conjunction and separators per locale ("and" vs "et" vs "und", Oxford comma rules
+included). Don't build these with string joins.
+
+```swift
+let names = ["Ada", "Linus", "Grace"]
+names.formatted(.list(type: .and))                    // "Ada, Linus, and Grace"
+names.formatted(.list(type: .or))                     // "Ada, Linus, or Grace"
+```
+
+For human-friendly relative dates ("2 hours ago", "in 3 days"), the simplest path in a
+view is `Text(date, style: .relative)`, which formats *and* auto-updates. Outside a view,
+`RelativeDateTimeFormatter` produces a localized relative string:
+
+```swift
+Text(event.startDate, style: .relative)               // "in 2 hours" — updates live
+
+let f = RelativeDateTimeFormatter()
+f.unitsStyle = .full                                  // .short, .abbreviated
+f.localizedString(for: event.startDate, relativeTo: .now)   // "in 2 hours"
+```
+
+<Callout type="rn">
+There's no `Intl.ListFormat` parity in most RN setups — you'd hand-join with commas and
+hope the locale matches. `.formatted(.list(type:))` is `Intl.ListFormat` done right. And
+`Text(date, style: .relative)` is `Intl.RelativeTimeFormat` plus a built-in ticking
+timer, so the label refreshes without your own interval.
+</Callout>
+
+## Right-to-left layout
+
+For Arabic, Hebrew, and other RTL languages, the system mirrors layout automatically —
+**if** you build with directional terms instead of physical ones. Use `leading`/
+`trailing`, not `left`/`right`. Use `.padding(.leading, …)`, not `.padding(.left, …)`.
+Then RTL mirroring is free; hardcoded `left`/`right` is what breaks it.
+
+```swift
+HStack {
+    Image(systemName: "chevron.forward")              // mirrors automatically in RTL
+    Text("Next")
+}
+.padding(.leading, 16)                                // becomes right padding in RTL
+.frame(maxWidth: .infinity, alignment: .leading)      // hugs the reading-start edge
+```
+
+Read or override the direction with the `\.layoutDirection` environment value — useful
+for previewing RTL or forcing a subtree:
+
+```swift
+@Environment(\.layoutDirection) private var direction  // .leftToRight / .rightToLeft
+
+ContentView()
+    .environment(\.layoutDirection, .rightToLeft)       // preview RTL without an Arabic build
+```
+
+SF Symbols and system images that imply direction (arrows, chevrons) mirror on their own.
+For a custom image that should flip, apply `.flipsForRightToLeftLayoutDirection(true)`.
+
+<Callout type="warn" title="leading/trailing, never left/right">
+The single biggest RTL bug is reaching for `.left`/`.right`. SwiftUI's `leading`/
+`trailing` resolve to the correct physical edge per layout direction — `leading` is the
+right edge in Arabic. Use directional alignment and padding everywhere and most RTL
+support is automatic.
+</Callout>
+
+<Callout type="rn">
+This mirrors React Native's `I18nManager.isRTL` and the `start`/`end` style props. SwiftUI's
+`leading`/`trailing` are RN's `start`/`end`; overriding `\.layoutDirection` is the
+declarative version of toggling `I18nManager.forceRTL(true)` — but you don't restart the
+app, and you can scope it to one subtree.
+</Callout>
+
+## Workflow — export, import, preview
+
+You don't email the `.xcstrings` file to translators. Use Xcode's localization exchange
+format. **Product ▸ Export Localizations…** writes one `.xcloc` bundle per language —
+a package containing the strings to translate plus context (screenshots, comments).
+Translators work in that bundle, and **Product ▸ Import Localizations…** merges the
+returned translations back into the catalog.
+
+To preview a locale while developing, you have three options, smallest scope first:
+
+```swift
+// 1. Per-preview / per-subtree override:
+#Preview {
+    ContentView()
+        .environment(\.locale, Locale(identifier: "ar"))
+        .environment(\.layoutDirection, .rightToLeft)
+}
+```
+
+```bash
+# 2. Per-run: set the app language scheme argument in Edit Scheme ▸ Run ▸ App Language,
+#    or pass it on launch:
+-AppleLanguages "(ar)" -AppleLocale "ar_SA"
+```
+
+Xcode also ships **pseudolanguages** (run scheme ▸ App Language ▸ *Double-Length
+Pseudolanguage* / *Right-to-Left Pseudolanguage*) to surface truncation and layout
+bugs before real translations exist.
+
+<Callout type="rn">
+The `.xcloc` round-trip is the platform's answer to syncing translation JSON with a TMS
+(Lokalise, Crowdin, Phrase). Export hands translators a context-rich bundle, import
+merges it back — versus committing raw `en.json`/`ar.json` and resolving conflicts by
+hand. For previewing, `.environment(\.locale, …)` beats relaunching with a changed
+device language the way you'd test RN.
+</Callout>
+
+For related building blocks, see [Controls & Input](/controls) for the bound inputs you'll
+localize, [Environment](/environment) for how `\.locale` and `\.layoutDirection` propagate,
+and [Layout](/layout) for `leading`/`trailing` alignment in depth.

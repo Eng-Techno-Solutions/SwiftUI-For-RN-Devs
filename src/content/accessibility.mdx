@@ -1,0 +1,543 @@
+---
+title: "Accessibility"
+description: "How SwiftUI makes views accessible by default, and the modifiers you reach for when the defaults aren't enough."
+eyebrow: "Production"
+---
+
+Accessibility in SwiftUI is mostly subtraction, not addition. The framework reads your view
+tree and produces a sensible VoiceOver experience for free — labels from `Text`, the
+"button" trait from `Button`, value descriptions from `Slider`. Your job is to fix the
+gaps: icon-only buttons with no text, custom-drawn controls the system can't interpret, and
+reading order that a visual layout implies but the accessibility tree doesn't. This page
+covers the modifiers that do that, plus Dynamic Type, Reduce Motion, and color settings —
+the parts of "accessibility" that ship in nearly every production app.
+
+## Accessible by default — and when to intervene
+
+A standard SwiftUI view is already accessible. `Text` exposes its string as the label,
+`Button` adds the button trait and fires on a VoiceOver double-tap, `Toggle` announces its
+on/off state, `Slider` is adjustable with swipe-up/swipe-down, and a navigation title is
+read as a heading. You get this with zero accessibility code.
+
+You intervene when the *visual* meaning and the *semantic* meaning diverge:
+
+```swift
+// BAD: VoiceOver reads "xmark.circle.fill" or nothing useful
+Button { dismiss() } label: {
+    Image(systemName: "xmark.circle.fill")
+}
+
+// GOOD: give the icon-only button a real label
+Button { dismiss() } label: {
+    Image(systemName: "xmark.circle.fill")
+}
+.accessibilityLabel("Close")
+```
+
+The repeating offenders: icon-only buttons, images that carry meaning, custom gauges and
+progress views you drew yourself, tappable `HStack`s that aren't `Button`s, and color used
+as the only signal. Everything else, leave alone — the defaults are good, and over-labeling
+a view that already reads correctly makes VoiceOver *worse*, not better.
+
+<Callout type="rn">
+
+In React Native nothing is accessible by default beyond the raw text — you opt in with
+`accessible`, `accessibilityLabel`, and `accessibilityRole` on almost every interactive
+view:
+
+```jsx
+<TouchableOpacity
+  accessible
+  accessibilityRole="button"
+  accessibilityLabel="Close"
+  onPress={dismiss}
+>
+  <Icon name="close" />
+</TouchableOpacity>
+```
+
+SwiftUI flips the default: `Button` already *is* accessible with the button trait, so you
+only add the label the icon couldn't supply. You're patching gaps, not wiring up every node.
+
+</Callout>
+
+## Labels, values & hints
+
+Three modifiers describe an element to VoiceOver, and they answer three different
+questions:
+
+- `.accessibilityLabel` — *what is this?* A short noun phrase. "Close", "Profile photo".
+- `.accessibilityValue` — *what is its current state?* "60 percent", "3 of 10".
+- `.accessibilityHint` — *what happens if I act on it?* A verb phrase. "Deletes the item".
+
+```swift
+Image(systemName: "heart.fill")
+    .foregroundStyle(isFavorite ? .red : .gray)
+    .accessibilityLabel("Favorite")
+    .accessibilityValue(isFavorite ? "On" : "Off")
+
+Button { delete() } label: {
+    Image(systemName: "trash")
+}
+.accessibilityLabel("Delete")
+.accessibilityHint("Removes this item permanently")
+```
+
+VoiceOver reads them in order: label, then value, then trait ("button"), then — after a
+pause, and only if the user leaves hints enabled — the hint. Keep the label terse and
+capitalized like a title; never repeat the trait in the label ("Close button" reads as
+"Close button button"). Hints are optional and many users disable them, so never put
+essential information in a hint.
+
+<Callout type="tip">
+
+`.accessibilityLabel` accepts a `Text`, so you can build it from interpolated state:
+`` .accessibilityLabel(Text("\(unreadCount) unread messages")) ``. Prefer one clear label
+over stitching together what VoiceOver would otherwise read from several child `Text`s.
+
+</Callout>
+
+<Callout type="rn">
+
+The names line up almost exactly: `accessibilityLabel` → `.accessibilityLabel`,
+`accessibilityValue={{ text }}` → `.accessibilityValue`, `accessibilityHint` →
+`.accessibilityHint`. The semantics match too — label is the name, value is the state, hint
+is the consequence. The difference is you set far fewer of them, because SwiftUI already
+filled in the obvious ones.
+
+</Callout>
+
+## Traits
+
+A *trait* tells assistive tech how to treat an element — as a button, a header, a selected
+item, an image. SwiftUI infers traits from the view type, but for custom views you add or
+remove them explicitly.
+
+```swift
+// A custom-drawn "row" that should behave like a button
+HStack { Text("Settings"); Spacer(); Image(systemName: "chevron.right") }
+    .contentShape(Rectangle())
+    .onTapGesture { open() }
+    .accessibilityAddTraits(.isButton)        // now VoiceOver announces "button"
+
+// Promote a styled label to a heading so the rotor can jump to it
+Text("Account")
+    .font(.title2).bold()
+    .accessibilityAddTraits(.isHeader)
+
+// Mark the current selection in a custom segmented control
+segment
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
+```
+
+Common traits: `.isButton`, `.isHeader`, `.isSelected`, `.isLink`, `.isImage`,
+`.isModal`, `.isSummaryElement`, `.startsMediaSession`. Use `.accessibilityRemoveTraits`
+when an inferred trait is wrong — e.g. a `Button` you've repurposed as a static label:
+
+```swift
+Button {} label: { Text("Read-only") }
+    .accessibilityRemoveTraits(.isButton)
+```
+
+<Callout type="rn">
+
+A trait is React Native's `accessibilityRole` plus `accessibilityState`. `.isButton` is
+`accessibilityRole="button"`, `.isHeader` is `accessibilityRole="header"`, and
+`.isSelected` is `accessibilityState={{ selected: true }}`. SwiftUI splits role-like traits
+and state-like traits into the same `AccessibilityTraits` option set, and you add or remove
+them rather than passing a single role string.
+
+</Callout>
+
+<Callout type="warn">
+
+Prefer a real `Button` over `.onTapGesture` plus `.accessibilityAddTraits(.isButton)`. A
+`Button` already carries the trait, fires on VoiceOver activation, supports the focus ring,
+and respects `disabled`. Reach for the manual trait only when you genuinely can't use the
+control — adding the trait alone does not make a tap-gesture view activatable the same way.
+
+</Callout>
+
+## Grouping with accessibilityElement
+
+By default each `Text`, `Image`, and control in a card is its own accessibility element, so
+VoiceOver makes the user swipe through every line. That's rarely what you want for a card —
+you want it read as one element. `.accessibilityElement(children:)` controls this.
+
+```swift
+VStack(alignment: .leading) {
+    Text("Aisha Khan").font(.headline)
+    Text("Product Designer").foregroundStyle(.secondary)
+    Text("Online").font(.caption).foregroundStyle(.green)
+}
+.accessibilityElement(children: .combine)
+// VoiceOver reads one element: "Aisha Khan, Product Designer, Online"
+```
+
+The three behaviors:
+
+| Behavior | What it does | Use for |
+| --- | --- | --- |
+| `.combine` | Merges all children into one element, concatenating their labels | A card/row that should read as a single unit |
+| `.ignore` | Discards children; you supply the label yourself | A custom control where the children are noise |
+| `.contain` | Keeps children as separate, navigable elements inside a container | A section/group you want navigable but bounded |
+
+`.ignore` (the default when you call `.accessibilityElement()` with no argument) is for when
+you draw something custom and describe it from scratch:
+
+```swift
+GaugeView(progress: 0.6)
+    .accessibilityElement()                   // children: .ignore
+    .accessibilityLabel("Storage used")
+    .accessibilityValue("60 percent")
+    .accessibilityAddTraits(.isImage)
+```
+
+<Callout type="rn">
+
+This is the SwiftUI answer to wrapping a card in a `View` with `accessible` and
+`accessibilityLabel`, which collapses its children into one node:
+
+```jsx
+<View accessible accessibilityLabel="Aisha Khan, Product Designer, Online">
+  ...
+</View>
+```
+
+`.combine` builds that combined label *for* you from the child `Text`s; `.ignore` is the
+case where you set `accessible` and write the label yourself, treating the children as
+decoration.
+
+</Callout>
+
+## Hiding & decorative content
+
+Not everything belongs in the accessibility tree. A purely decorative divider, a background
+flourish, or an icon that merely repeats the adjacent text is noise to a VoiceOver user.
+Remove it with `.accessibilityHidden(true)`:
+
+```swift
+HStack {
+    Image(systemName: "envelope")
+        .accessibilityHidden(true)            // the label already says "Email"
+    Text("Email")
+}
+```
+
+For images specifically, `Image(decorative:)` is the precise tool — it loads the asset but
+contributes no label and is skipped by VoiceOver, so it's the right choice for ornamental
+artwork:
+
+```swift
+Image(decorative: "header-pattern")           // drawn, but invisible to accessibility
+    .resizable()
+    .scaledToFit()
+```
+
+<Callout type="note">
+
+`.accessibilityHidden(true)` hides a view *and its entire subtree* from accessibility. Use
+it on the wrapper, not on each child, and be careful not to hide something interactive — a
+hidden button can't be reached by VoiceOver at all, which is a bug, not a styling choice.
+
+</Callout>
+
+<Callout type="rn">
+
+`.accessibilityHidden(true)` is React Native's `accessibilityElementsHidden` (iOS) /
+`importantForAccessibility="no-hide-descendants"` (Android), and `Image(decorative:)` is the
+idiomatic shortcut for an image with no `accessibilityLabel` that you also want excluded from
+focus. In RN you'd set `accessibilityRole="image"` only when the image *is* meaningful;
+SwiftUI's decorative initializer is the inverse — explicitly meaningless.
+
+</Callout>
+
+## Custom actions
+
+VoiceOver users can't reach swipe-to-delete or a hidden context menu the way a sighted user
+can. `.accessibilityAction` exposes those operations through the rotor's Actions menu, so
+they're discoverable without a gesture they can't perform.
+
+```swift
+MessageRow(message: message)
+    .accessibilityActions {
+        Button("Reply") { reply() }
+        Button("Mark as read") { markRead() }
+        Button("Delete", role: .destructive) { delete() }
+    }
+```
+
+For a single action you can use the kind-based overload — `.magicTap` (the two-finger
+double-tap, e.g. play/pause) and `.escape` (the two-finger Z scrub, to dismiss) are the
+built-in kinds worth knowing:
+
+```swift
+PlayerView()
+    .accessibilityAction(.magicTap) { togglePlayback() }
+
+SheetContent()
+    .accessibilityAction(.escape) { dismiss() }
+```
+
+`.accessibilityAdjustableAction` is the one to reach for on a *custom* slider or stepper. It
+maps the swipe-up / swipe-down VoiceOver gesture onto increment/decrement, giving your
+hand-built control the same adjustable behavior the native `Slider` gets for free:
+
+```swift
+struct RatingControl: View {
+    @Binding var rating: Int
+
+    var body: some View {
+        StarRow(rating: rating)
+            .accessibilityElement()
+            .accessibilityLabel("Rating")
+            .accessibilityValue("\(rating) of 5")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: rating = min(rating + 1, 5)
+                case .decrement: rating = max(rating - 1, 1)
+                @unknown default: break
+                }
+            }
+    }
+}
+```
+
+<Callout type="rn">
+
+React Native has `accessibilityActions={[{ name: 'delete' }]}` plus an `onAccessibilityAction`
+handler, and the adjustable role with `onAccessibilityIncrement` / `onAccessibilityDecrement`.
+SwiftUI's `.accessibilityActions { Button(...) }` is the same idea with real `Button`s instead
+of a name array, and `.accessibilityAdjustableAction { direction in … }` is the unified
+increment/decrement callback. The `@unknown default` is required because the direction enum
+can gain cases in future OS versions.
+
+</Callout>
+
+## Dynamic Type
+
+Dynamic Type lets users scale text system-wide, from small up through the five accessibility
+sizes. Use a **semantic font** (`.body`, `.headline`, `.title`, `.caption`…) and your text
+scales automatically — this is the single most important accessibility habit, and it costs
+nothing:
+
+```swift
+Text("Scales automatically").font(.headline)   // GOOD — respects Dynamic Type
+Text("Frozen at 17pt").font(.system(size: 17)) // fixed size — avoid for body text
+```
+
+When you need a *custom* numeric value to scale alongside text — an icon size, padding,
+a corner radius — wrap it in `@ScaledMetric`. It reads the current size category and scales
+your base value, tracking the same axis as the font you tie it to:
+
+```swift
+struct Badge: View {
+    @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 20
+    @ScaledMetric private var spacing: CGFloat = 8
+
+    var body: some View {
+        HStack(spacing: spacing) {
+            Image(systemName: "bell")
+                .font(.system(size: iconSize))
+            Text("Alerts")
+        }
+    }
+}
+```
+
+To stop runaway layouts at the largest accessibility sizes, clamp the range with
+`.dynamicTypeSize(...)`. Pass a single size to pin, or a range to bound — apply it high in
+the tree so it cascades:
+
+```swift
+ContentView()
+    .dynamicTypeSize(.large ... .accessibility3)   // allow scaling up to a3, no further
+```
+
+You can also read the current size from the environment to adapt layout — for example, swap
+an `HStack` for a `VStack` once text gets huge:
+
+```swift
+@Environment(\.dynamicTypeSize) private var typeSize
+
+var body: some View {
+    let layout = typeSize.isAccessibilitySize
+        ? AnyLayout(VStackLayout())
+        : AnyLayout(HStackLayout())
+    layout { Image(systemName: "star"); Text("Featured") }
+}
+```
+
+`.minimumScaleFactor` is the escape hatch when text genuinely must fit a fixed space — it
+shrinks the text down to the given fraction before truncating. Use it sparingly; shrinking
+text fights the user's stated size preference, so prefer reflowing layout over scaling down:
+
+```swift
+Text(title)
+    .lineLimit(1)
+    .minimumScaleFactor(0.7)        // shrink to 70% before truncating with "…"
+```
+
+<Callout type="warn">
+
+Don't hardcode `.font(.system(size:))` for body content and don't pin frames so tight that
+large type truncates. Test at the largest accessibility sizes and make sure nothing clips —
+favor `.lineLimit(nil)` and flexible frames over `.minimumScaleFactor` so the text reflows
+instead of shrinking.
+
+</Callout>
+
+<Callout type="rn">
+
+SwiftUI's semantic fonts are RN's `allowFontScaling` — except it's the default and tied to
+named text styles, not a per-`Text` opt-in. `@ScaledMetric` has no RN equivalent; you'd read
+`PixelRatio.getFontScale()` and multiply by hand. `.dynamicTypeSize(.large ... .accessibility3)`
+is the declarative version of capping `maxFontSizeMultiplier` on `Text`.
+
+</Callout>
+
+## Reduce Motion
+
+Some users disable large animations system-wide. Read `accessibilityReduceMotion` from the
+environment and either drop the animation or swap it for a gentler cross-fade:
+
+```swift
+struct PulseView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isOn = false
+
+    var body: some View {
+        Circle()
+            .scaleEffect(isOn ? 1.2 : 1.0)
+            .onAppear {
+                if !reduceMotion {
+                    withAnimation(.easeInOut.repeatForever()) { isOn = true }
+                }
+            }
+    }
+}
+```
+
+For a transition, branch the animation rather than the whole view — `nil` means "apply the
+state change instantly":
+
+```swift
+withAnimation(reduceMotion ? nil : .spring) {
+    showDetail.toggle()
+}
+```
+
+<Callout type="rn">
+
+This is `AccessibilityInfo.isReduceMotionEnabled()` plus the `reduceMotionChanged` listener,
+but SwiftUI delivers it as a reactive `@Environment` value — when the user toggles the setting,
+your `body` re-runs and the animation branch flips automatically, no event subscription to
+manage. The full animation toolkit, including value-scoped `.animation(_:value:)`, is on the
+[Animations](/animations) page.
+
+</Callout>
+
+## Color & contrast
+
+Color must never be the *only* carrier of meaning — a red dot and a green dot are identical
+to a user with color blindness. Pair color with a glyph, a label, or a shape, and lean on
+three environment values to adapt when the user asks for it:
+
+- `accessibilityDifferentiateWithoutColor` — add a shape/symbol alongside color.
+- `colorSchemeContrast` (`.increased` / `.standard`) — the Increase Contrast setting.
+- `accessibilityReduceTransparency` — replace blur/material with an opaque fill.
+
+```swift
+struct StatusDot: View {
+    let isOnline: Bool
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(isOnline ? .green : .gray)
+                .frame(width: 10, height: 10)
+
+            if differentiate {                 // add a glyph when color alone won't do
+                Image(systemName: isOnline ? "checkmark" : "xmark")
+                    .font(.caption2)
+            }
+        }
+        .accessibilityLabel(isOnline ? "Online" : "Offline")
+    }
+}
+```
+
+```swift
+@Environment(\.colorSchemeContrast) private var contrast
+@Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+var border: Color { contrast == .increased ? .primary : .secondary }
+var background: AnyShapeStyle {
+    reduceTransparency ? AnyShapeStyle(.background) : AnyShapeStyle(.thinMaterial)
+}
+```
+
+<Callout type="tip">
+
+Aim for the WCAG contrast ratio — 4.5:1 for body text — and prefer semantic colors
+(`.primary`, `.secondary`, `Color(.label)`) and `Material` backgrounds, which already adapt
+to light/dark and the contrast setting. The status label above also sets a text
+`.accessibilityLabel`, so VoiceOver hears "Online" regardless of color or glyph.
+
+</Callout>
+
+<Callout type="rn">
+
+React Native exposes `AccessibilityInfo.isReduceTransparencyEnabled()` and a few related
+queries, but there's no first-class "differentiate without color" hook — you'd typically just
+always ship a glyph plus color. SwiftUI surfaces all three as reactive `@Environment` values,
+so you can keep the cleaner color-only look by default and add the glyph only when the user
+opts in.
+
+</Callout>
+
+## Testing & reading order
+
+You can't eyeball accessibility — you have to hear and inspect it. Three tools:
+
+- **VoiceOver** — turn it on (Settings, or triple-click the side button) and swipe through
+  your screen on a real device. This is the ground truth. Listen for missing labels, "button
+  button" doubling, decorative junk, and wrong order.
+- **Accessibility Inspector** (Xcode → Open Developer Tool) — point it at the Simulator to
+  see each element's label, value, traits, and hierarchy, run an audit that flags missing
+  labels and low contrast, and step through elements without learning VoiceOver gestures.
+- **The rotor** — a VoiceOver control (twist two fingers) that jumps between headings, links,
+  form controls, and your custom actions. If your `.isHeader` traits and
+  `.accessibilityActions` are right, the rotor navigation just works.
+
+When the visual layout implies a reading order the tree doesn't follow, fix it with
+`.accessibilitySortPriority` — VoiceOver reads higher values first within a container
+(default is `0`):
+
+```swift
+ZStack {
+    Text("Subtitle").accessibilitySortPriority(1)
+    Text("Headline").accessibilitySortPriority(2)   // read first despite Z-order
+}
+```
+
+<Callout type="note">
+
+`.accessibilitySortPriority` only reorders *within the same container*. If reading order is
+wrong across containers, restructure the view hierarchy or use
+`.accessibilityElement(children: .contain)` to define the container explicitly, then set
+priorities inside it. Don't reach for sort priority until you've confirmed the layout itself
+isn't the problem.
+
+</Callout>
+
+<Callout type="rn">
+
+The closest RN equivalent of the Accessibility Inspector is Xcode's same tool pointed at your
+RN app, plus the platform screen readers (VoiceOver / TalkBack) — there's no cross-platform
+rotor. RN has no direct analogue to `.accessibilitySortPriority`; you'd reorder the actual
+view tree or use platform-specific props. SwiftUI lets you keep the visual order and override
+the spoken order declaratively.
+
+</Callout>

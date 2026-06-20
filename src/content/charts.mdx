@@ -1,0 +1,440 @@
+---
+title: "Charts"
+description: "Swift Charts — a declarative, mark-based framework for bar, line, point, area, and pie charts with axes, scales, scrolling, and selection."
+eyebrow: "SwiftUI"
+---
+
+Swift Charts is Apple's first-party charting framework (iOS 16+), and it feels like SwiftUI
+all the way down. Instead of wiring up an SVG library and computing paths yourself, you
+describe a `Chart { }` and drop **marks** — `BarMark`, `LineMark`, `PointMark` — pointing each
+mark's `x` and `y` at fields of your data. The framework computes scales, axes, legends, and
+colors for you. The whole thing is declarative and composable, exactly like the rest of
+SwiftUI. This page targets iOS 16+, calling out the iOS 17 additions (selection, scrolling,
+`SectorMark`) where they appear.
+
+## Import and the Chart container
+
+`import Charts` is separate from `import SwiftUI`. A chart is a `Chart` view whose body is one
+or more marks. The most common form takes a collection and a mark builder — the trailing
+closure runs once per data point:
+
+```swift
+import SwiftUI
+import Charts
+
+struct Sale: Identifiable {
+    let id = UUID()
+    let day: String
+    let revenue: Double
+}
+
+let week = [
+    Sale(day: "Mon", revenue: 1200),
+    Sale(day: "Tue", revenue: 1800),
+    Sale(day: "Wed", revenue: 900),
+    Sale(day: "Thu", revenue: 2100),
+    Sale(day: "Fri", revenue: 2600),
+]
+
+struct WeekChart: View {
+    var body: some View {
+        Chart(week) { sale in
+            BarMark(
+                x: .value("Day", sale.day),
+                y: .value("Revenue", sale.revenue)
+            )
+        }
+    }
+}
+```
+
+A `Chart` fills the space it's given, so size it with `.frame(height:)` like any view. Each
+mark you add inside the closure is plotted against shared scales the chart infers from your
+data — you never set axis ranges manually unless you want to override them.
+
+<Callout type="rn">
+
+In React Native there's no first-party charting. You reach for `victory-native`,
+`react-native-svg-charts`, or hand-roll paths on `react-native-skia` — each is a tree of
+`<VictoryBar>`/`<Path>` components plus manual scale math:
+
+```jsx
+<VictoryChart>
+  <VictoryBar data={week} x="day" y="revenue" />
+</VictoryChart>
+```
+
+Swift Charts is closer in spirit to Victory's declarative style, but the scales, axes, and
+legend are computed for you — far less boilerplate, and no extra dependency to install.
+
+</Callout>
+
+## Mark types
+
+A **mark** is one visual representation of your data — a bar, a line, a dot. You compose a
+chart from one or more mark types, and you can layer several in the same `Chart` to overlay
+them:
+
+```swift
+Chart(week) { sale in
+    BarMark(x: .value("Day", sale.day), y: .value("Revenue", sale.revenue))
+    LineMark(x: .value("Day", sale.day), y: .value("Revenue", sale.revenue))   // overlaid
+}
+```
+
+| Mark | Renders | Typical use |
+| --- | --- | --- |
+| `BarMark` | Rectangular bars | Categorical comparisons, counts, histograms |
+| `LineMark` | Connected line | Trends over time |
+| `PointMark` | Individual dots | Scatter plots, emphasis points |
+| `AreaMark` | Filled region under a line | Volume/magnitude over time |
+| `RuleMark` | A single horizontal/vertical reference line | Averages, thresholds, selection indicator |
+| `RectangleMark` | An arbitrary filled rectangle | Heatmap cells, highlighted ranges |
+| `SectorMark` | A pie/donut wedge (**iOS 17+**) | Part-of-whole breakdowns |
+
+`RuleMark` is special: you give it a constant for one axis to draw a reference line. This is
+how you draw a "goal" or "average" line across the chart:
+
+```swift
+Chart(week) { sale in
+    BarMark(x: .value("Day", sale.day), y: .value("Revenue", sale.revenue))
+}
+.chartYScale(domain: 0...3000)
+// average line across all bars
+RuleMark(y: .value("Target", 2000))
+    .foregroundStyle(.red)
+    .lineStyle(StrokeStyle(lineWidth: 1, dash: [5]))
+```
+
+`SectorMark` (iOS 17) builds pie and donut charts. Pass an `angle:` for the wedge size and an
+`innerRadius:` to cut out the center (a donut):
+
+```swift
+Chart(categories) { item in
+    SectorMark(
+        angle: .value("Amount", item.amount),
+        innerRadius: .ratio(0.6),       // 0 = full pie, >0 = donut hole
+        angularInset: 1.5
+    )
+    .foregroundStyle(by: .value("Category", item.name))
+}
+```
+
+<Callout type="warn">
+
+`SectorMark` and the selection/scrolling modifiers below are **iOS 17+**. `BarMark`,
+`LineMark`, `PointMark`, `AreaMark`, `RuleMark`, and `RectangleMark` are available from iOS
+16. Gate the iOS 17 features behind `if #available(iOS 17, *)` if you still ship to 16.
+
+</Callout>
+
+## Plotting data with .value and PlottableValue
+
+Every mark axis takes a `PlottableValue`, which you build with `.value(_:_:)`. The first
+argument is the **label** (used for axes, legends, and accessibility); the second is the actual
+data — a literal, or a key path read from your model. The value's type drives how the axis is
+treated: a `String` or enum becomes a **categorical** axis, a `Double`/`Int` becomes a
+**quantitative** axis, and a `Date` becomes a **temporal** axis automatically.
+
+```swift
+BarMark(
+    x: .value("Day", sale.day),         // String → categorical x-axis
+    y: .value("Revenue", sale.revenue)  // Double → quantitative y-axis
+)
+```
+
+Your data should be `Identifiable` so the chart (and `ForEach`) can track each point stably.
+When you need finer control than the `Chart(collection)` shorthand — multiple series, mixed
+marks, conditional marks — use an explicit `ForEach` inside `Chart`:
+
+```swift
+Chart {
+    ForEach(week) { sale in
+        BarMark(x: .value("Day", sale.day), y: .value("Revenue", sale.revenue))
+    }
+    RuleMark(y: .value("Average", average))   // a non-repeating mark alongside the loop
+}
+```
+
+<Callout type="rn">
+
+`.value("Day", sale.day)` is the analog of Victory's `x="day"` accessor strings, but it's
+type-checked: you pass a real key path / value, not a string field name that fails silently
+at runtime. The label string is purely for display (axis ticks, legend, VoiceOver) — the
+second argument is the data that gets plotted.
+
+</Callout>
+
+## Series and color
+
+To split data into colored series, hand a categorical field to `.foregroundStyle(by:)`. The
+chart assigns a color per category and **generates a legend automatically** — you don't build
+one. Use `.symbol(by:)` to also vary point/line markers by category (useful for color-blind
+accessibility and printed output):
+
+```swift
+struct Reading: Identifiable {
+    let id = UUID()
+    let month: String
+    let city: String      // the series field
+    let temp: Double
+}
+
+Chart(readings) { reading in
+    LineMark(
+        x: .value("Month", reading.month),
+        y: .value("Temp", reading.temp)
+    )
+    .foregroundStyle(by: .value("City", reading.city))   // one line + color per city
+    .symbol(by: .value("City", reading.city))            // distinct marker per city
+}
+```
+
+That single `.foregroundStyle(by:)` is what turns a flat list of readings into a multi-series
+line chart: every distinct `city` value becomes its own line with its own legend entry. To pin
+exact colors instead of letting the chart choose, set a foreground-style scale:
+
+```swift
+.chartForegroundStyleScale([
+    "Cairo": Color.orange,
+    "Oslo": Color.blue,
+])
+```
+
+<Callout type="note">
+
+`.foregroundStyle(.red)` (a constant style) colors **all** marks one color. `.foregroundStyle(by: .value(...))` (a *categorical* style) colors marks **per category** and produces the
+legend. Reach for `by:` whenever you have more than one series; reach for the constant form
+when you just want a specific solid color.
+
+</Callout>
+
+## Axes and scales
+
+By default the chart draws sensible axes. To customize, use `.chartXAxis` / `.chartYAxis` with
+an `AxisMarks` builder composed of `AxisGridLine`, `AxisTick`, and `AxisValueLabel`. Omit a
+component to remove it:
+
+```swift
+Chart(week) { sale in
+    BarMark(x: .value("Day", sale.day), y: .value("Revenue", sale.revenue))
+}
+.chartYAxis {
+    AxisMarks(values: [0, 1000, 2000, 3000]) { value in
+        AxisGridLine()
+        AxisValueLabel {
+            if let revenue = value.as(Double.self) {
+                Text(revenue, format: .currency(code: "USD").precision(.fractionLength(0)))
+            }
+        }
+    }
+}
+.chartXAxis {
+    AxisMarks { AxisValueLabel() }   // labels only, no grid lines
+}
+```
+
+For a date axis, `AxisMarks(values: .stride(by: .month))` controls tick spacing. To force a
+fixed range rather than the inferred one, set the scale domain with `.chartXScale` /
+`.chartYScale`:
+
+```swift
+.chartYScale(domain: 0...3000)                 // pin the y range
+.chartXScale(domain: ["Mon", "Tue", "Wed"])    // fix categorical order/membership
+```
+
+<Callout type="rn">
+
+In Victory you configure `<VictoryAxis tickValues={...} tickFormat={...} />` as sibling
+components and pass a `domain` prop to the chart. Swift Charts splits this into two concerns:
+`.chartXScale(domain:)` controls the **data range**, while `.chartXAxis { }` controls the
+**visual ticks/labels/grid**. `AxisValueLabel(format:)` replaces `tickFormat`.
+
+</Callout>
+
+## Styling
+
+Marks accept the same kinds of modifiers as views. The ones you'll use constantly:
+
+```swift
+// Smooth a line instead of straight segments
+LineMark(x: .value("Day", sale.day), y: .value("Revenue", sale.revenue))
+    .interpolationMethod(.catmullRom)          // .linear (default), .monotone, .stepStart…
+
+// Rounded bars with a gradient fill
+BarMark(x: .value("Day", sale.day), y: .value("Revenue", sale.revenue))
+    .foregroundStyle(
+        .linearGradient(colors: [.blue, .teal], startPoint: .bottom, endPoint: .top)
+    )
+    .cornerRadius(6)
+
+// Attach a label to a mark
+BarMark(x: .value("Day", sale.day), y: .value("Revenue", sale.revenue))
+    .annotation(position: .top) {
+        Text(sale.revenue, format: .number).font(.caption2)
+    }
+```
+
+`.annotation(position:)` floats arbitrary SwiftUI content next to a mark — `.top`,
+`.bottom`, `.leading`, `.trailing`, `.overlay`. Control the legend with `.chartLegend`:
+
+```swift
+.chartLegend(position: .top, alignment: .leading)
+.chartLegend(.hidden)        // hide it entirely
+```
+
+<Callout type="tip">
+
+`.interpolationMethod(.catmullRom)` is the easy win that makes a line chart look polished —
+it smooths the curve through your points without overshooting the way a naive bezier does.
+Apply the same method to a matching `AreaMark` so the fill follows the smoothed line.
+
+</Callout>
+
+## Interactivity and scrolling (iOS 17)
+
+iOS 17 added first-class selection. `.chartXSelection(value:)` binds the user's tap/drag
+position on the x-axis to an optional `Plottable` — typically the category or date they're
+pointing at. The idiom is to draw a `RuleMark` at the selected value with an `.annotation`
+acting as a tooltip:
+
+```swift
+struct InteractiveChart: View {
+    @State private var selectedDay: String?
+
+    var body: some View {
+        Chart(week) { sale in
+            BarMark(x: .value("Day", sale.day), y: .value("Revenue", sale.revenue))
+                .foregroundStyle(selectedDay == sale.day ? Color.blue : Color.blue.opacity(0.4))
+        }
+        .chartXSelection(value: $selectedDay)
+        .chartOverlay { _ in
+            if let selectedDay,
+               let sale = week.first(where: { $0.day == selectedDay }) {
+                // draw a callout for the selected bar
+                Text("\(sale.day): \(sale.revenue, format: .currency(code: "USD"))")
+            }
+        }
+    }
+}
+```
+
+For pie/donut selection use `.chartAngleSelection(value:)` with a `SectorMark` chart. For
+charts with more data than fits, make an axis scrollable and (optionally) bind the scroll
+position:
+
+```swift
+@State private var scrollX: String = "Mon"
+
+Chart(manyDays) { sale in
+    BarMark(x: .value("Day", sale.day), y: .value("Revenue", sale.revenue))
+}
+.chartScrollableAxes(.horizontal)         // enable horizontal scrolling
+.chartXVisibleDomain(length: 7)           // show 7 bars at a time
+.chartScrollPosition(x: $scrollX)         // read/drive the leading visible x value
+```
+
+<Callout type="rn">
+
+In a Victory/Skia chart you'd capture touches with a `PanResponder` or a gesture handler,
+hit-test the nearest datum yourself, and position a tooltip absolutely. Swift Charts gives you
+`.chartXSelection(value:)` — a single two-way binding that hands you the selected value, and
+`.chartScrollableAxes` for scrolling, no gesture code on your side.
+
+</Callout>
+
+## A complete worked example
+
+A weekly sales bar chart with a target line, formatted axis, and value annotations:
+
+```swift
+struct SalesChart: View {
+    let week: [Sale]
+    let target = 2000.0
+
+    var body: some View {
+        Chart {
+            ForEach(week) { sale in
+                BarMark(
+                    x: .value("Day", sale.day),
+                    y: .value("Revenue", sale.revenue)
+                )
+                .foregroundStyle(sale.revenue >= target ? Color.green : Color.orange)
+                .cornerRadius(6)
+                .annotation(position: .top) {
+                    Text(sale.revenue, format: .number.precision(.fractionLength(0)))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            RuleMark(y: .value("Target", target))
+                .foregroundStyle(.gray)
+                .lineStyle(StrokeStyle(lineWidth: 1, dash: [4]))
+                .annotation(position: .top, alignment: .trailing) {
+                    Text("Target").font(.caption2)
+                }
+        }
+        .chartYScale(domain: 0...3000)
+        .frame(height: 260)
+        .padding()
+    }
+}
+```
+
+The same data shape, plotted as a two-series line chart — one line per region, smoothed,
+with points and an automatic legend:
+
+```swift
+struct RegionTrend: Identifiable {
+    let id = UUID()
+    let month: String
+    let region: String
+    let revenue: Double
+}
+
+struct TrendChart: View {
+    let trends: [RegionTrend]
+
+    var body: some View {
+        Chart(trends) { trend in
+            LineMark(
+                x: .value("Month", trend.month),
+                y: .value("Revenue", trend.revenue)
+            )
+            .foregroundStyle(by: .value("Region", trend.region))
+            .symbol(by: .value("Region", trend.region))
+            .interpolationMethod(.catmullRom)
+        }
+        .chartLegend(position: .bottom)
+        .frame(height: 260)
+        .padding()
+    }
+}
+```
+
+The two charts differ only in the mark type and the one `.foregroundStyle(by:)` line — that's
+the leverage of the mark model. Swap `BarMark` for `LineMark`, add a series field, and you have
+a different chart from the same data.
+
+## Choosing a chart type
+
+| You want to show | Mark | Notes |
+| --- | --- | --- |
+| Compare values across categories | `BarMark` | The default for counts and discrete groups |
+| A trend over time | `LineMark` | Use a `Date` x value for a temporal axis |
+| Volume/magnitude over time | `AreaMark` | A `LineMark` with the area under it filled |
+| Relationship between two numbers | `PointMark` | Scatter plot; vary `by:` for a third dimension |
+| A reference threshold or average | `RuleMark` | One constant axis value; pairs with any chart |
+| Highlighted ranges or heatmap cells | `RectangleMark` | Explicit rectangle from value ranges |
+| Part-of-whole breakdown | `SectorMark` | Pie/donut, **iOS 17+**; use `innerRadius:` for donut |
+| Multiple series | any mark + `.foregroundStyle(by:)` | Generates the legend automatically |
+
+<Callout type="rn">
+
+The mental model carries over from any charting library: pick a mark that matches the data's
+shape. The difference is that here you don't pick a *component* per chart type and re-learn its
+props — you stay inside one `Chart { }` and change the mark. For data, formatting, and
+networking that feeds these charts, see [Networking](/networking) and
+[Lists & ScrollViews](/lists).
+
+</Callout>

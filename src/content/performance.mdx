@@ -1,0 +1,495 @@
+---
+title: "Performance"
+description: "How SwiftUI decides to re-render, why @Observable tracking is granular, keeping body cheap, lazy containers, and measuring with Instruments — practical, measurement-first."
+eyebrow: "Production"
+---
+
+SwiftUI is fast by default, and most "performance problems" are really *correctness*
+problems — a `body` doing too much, a view losing identity, or work running on the main
+actor that shouldn't be. This page is about understanding the update model well enough to
+not fight it, then measuring before you optimize. Don't guess; reach for Instruments and
+`Self._printChanges()` and let the data tell you where the time goes.
+
+## How SwiftUI decides to re-render
+
+A SwiftUI `View` is a lightweight value type — a struct describing what should appear. The
+framework builds it constantly; constructing one is nearly free. What matters is `body`:
+when a dependency a view reads changes, SwiftUI **recomputes that view's `body`**, diffs
+the result against the previous render, and applies only the real differences to the
+backing render tree.
+
+So an update is two things working together:
+
+- **Identity** — does this view represent the *same* element as last time, or a new one?
+  Same identity means SwiftUI updates the existing element in place (keeping its `@State`);
+  a new identity means it tears down the old one and builds fresh.
+- **Body recomputation** — for views that kept their identity, SwiftUI re-runs `body` to
+  produce a new description and diffs it.
+
+Dependencies are tracked automatically: read `@State`, an `@Observable` property, an
+`@Environment` value, or a `@Binding` inside `body`, and SwiftUI records that read. Change
+that value later and only the views that actually read it recompute.
+
+```swift
+struct CounterLabel: View {
+    let count: Int            // a dependency: passed in by value
+
+    var body: some View {
+        Text("Count: \(count)")   // recomputes only when `count` differs
+    }
+}
+```
+
+<Callout type="rn">
+
+This is React's render model with one big difference: there is no virtual-DOM reconcile
+of the *whole* subtree on every state change. SwiftUI recomputes only the bodies whose
+tracked dependencies changed — closer to a fine-grained signals library (Solid, Preact
+signals) than to React's top-down re-render. The `key`/identity concept is the same; the
+"re-render everything below and let the diff sort it out" part is not.
+
+</Callout>
+
+<Callout type="note">
+
+Because views are cheap value types, "this view re-rendered" is not automatically a
+problem. A `body` that just lays out a few `Text`s and re-runs is invisible in a profile.
+The cost shows up when `body` itself is expensive — which is the next section.
+
+</Callout>
+
+## @Observable's granular tracking
+
+The single biggest invalidation win in modern SwiftUI is the Observation framework. With
+the `@Observable` macro, a view forms a dependency on a model property **only if `body`
+actually reads it**. Change a property no `body` reads and nothing updates; change one that
+three views read and exactly those three recompute.
+
+```swift
+import Observation
+
+@Observable
+class Library {
+    var books: [Book] = []
+    var filter: Filter = .all
+}
+
+struct CountView: View {
+    let library: Library
+    var body: some View {
+        Text("\(library.books.count)")   // depends on `books` only
+    }
+}
+
+struct FilterView: View {
+    let library: Library
+    var body: some View {
+        Text(library.filter.label)       // depends on `filter` only
+    }
+}
+```
+
+Mutating `library.filter` recomputes `FilterView` and leaves `CountView` untouched, even
+though both hold the same object. Computed properties track too: a view reading
+`availableBooksCount` (which filters `books`) re-renders when `books` changes.
+
+<Callout type="note">
+
+Contrast with the legacy `ObservableObject` / `@Published` model: any `@Published` change
+fires the object's `objectWillChange` publisher, which invalidates **every** view observing
+that object — even views that never read the changed property. That whole-object
+invalidation is why pre-iOS-17 apps often over-render. The `@Observable` macro replaces it
+with per-property dependencies and no `@Published` annotations. See [State](/state) for the
+full data-flow picture.
+
+</Callout>
+
+<Callout type="rn">
+
+`@Observable`'s automatic per-property subscription is what you'd hand-build with a Zustand
+selector (`useStore(s => s.filter)`) or a memoized React Context split to stop unrelated
+consumers re-rendering. SwiftUI gives you the selector for free: a view "selects" simply by
+reading a property in `body`. Reading the whole object but using one field is fine —
+tracking keys off the actual property access, not the reference.
+
+</Callout>
+
+## Keep body cheap
+
+`body` runs on every update, on the main actor. Treat it like a hot path: it should
+*describe* the UI, not *compute* it. Sorting, filtering, date formatting, regex, JSON
+work — none of that belongs inline in `body`.
+
+```swift
+// Bad: re-sorts and re-filters on every single re-render
+struct FeedView: View {
+    let posts: [Post]
+    var body: some View {
+        List(posts.filter(\.isPublished).sorted { $0.date > $1.date }) { post in
+            PostRow(post: post)
+        }
+    }
+}
+```
+
+Precompute in the model and expose a stable value. With `@Observable`, a computed property
+is cached against its inputs by the dependency graph, and you can memoize explicitly when
+the work is heavy:
+
+```swift
+@Observable
+class Feed {
+    var posts: [Post] = []
+    private(set) var visiblePosts: [Post] = []
+
+    func reload(_ new: [Post]) {
+        posts = new
+        // do the expensive ordering ONCE, off the render path
+        visiblePosts = new.filter(\.isPublished).sorted { $0.date > $1.date }
+    }
+}
+
+struct FeedView: View {
+    let feed: Feed
+    var body: some View {
+        List(feed.visiblePosts) { PostRow(post: $0) }   // body just reads
+    }
+}
+```
+
+<Callout type="warn">
+
+Avoid allocating new reference values or doing I/O inside `body`. Creating a `DateFormatter`
+per render (they're expensive to build), constructing a fresh array, or touching disk in
+`body` multiplies cost by every update. Build formatters once and store them; prefer the
+`.formatted()` API which caches internally.
+
+</Callout>
+
+<Callout type="rn">
+
+This is the React rule "don't do expensive work in render — `useMemo` it." SwiftUI has no
+`useMemo`; the equivalent is *move it into the model* so it runs on data change, not on
+render. An `@Observable` computed property is the closest analog to a memoized selector, but
+for genuinely heavy work compute eagerly and store the result, as above.
+
+</Callout>
+
+## Structural identity and `.id()`
+
+SwiftUI assigns most views their identity *structurally* — from their position in the view
+tree. The `.id(_:)` modifier lets you override that and bind identity to a value. When the
+id value changes, SwiftUI treats it as a **brand-new view**: it tears down the old one and
+resets *all* its state — `@State`, `@FocusState`, `@GestureState`, in-flight `.task`s,
+animations.
+
+```swift
+// Intentional reset: a fresh editor per selected document
+DocumentEditor(document: doc)
+    .id(doc.id)        // new doc.id → new editor, cleared local state
+```
+
+That's the legitimate use. The trap is using `.id()` to force refreshes, or feeding it an
+unstable value, which silently throws away state and does extra teardown/rebuild work on
+every change.
+
+```swift
+// Bad: id changes every render → editor state lost constantly, plus rebuild cost
+DocumentEditor(document: doc)
+    .id(UUID())        // never do this
+```
+
+For `ForEach`, identity comes from the element's `id`. Stable, unique `Identifiable` ids
+are what let SwiftUI move, insert, and animate rows correctly. Index-based or duplicate ids
+cause state to leak between rows and animations to misfire.
+
+```swift
+ForEach(tasks) { task in TaskRow(task: task) }   // task.id is stable & unique
+```
+
+<Callout type="warn">
+
+Never use array **indices** as `ForEach` ids for data that reorders or has insertions
+(`ForEach(items.indices, ...)`), and never `id: \.self` on a collection that can contain
+duplicates. Both break identity: SwiftUI reuses the wrong element's state and the diff
+produces visual glitches. This is exactly React's index-as-key bug — but silent, with no
+console warning. See [Lists](/lists) for the identity rules in depth.
+
+</Callout>
+
+## Skipping updates with Equatable views
+
+When a view's inputs haven't meaningfully changed, you can tell SwiftUI to skip recomputing
+its `body` by making it `Equatable`. If `==` returns `true` against the previous value,
+SwiftUI keeps the old render and doesn't re-run `body`.
+
+```swift
+struct PriceTag: View, Equatable {
+    let amount: Decimal
+    let currency: String
+
+    static func == (lhs: PriceTag, rhs: PriceTag) -> Bool {
+        lhs.amount == rhs.amount && lhs.currency == rhs.currency
+    }
+
+    var body: some View {
+        Text(amount, format: .currency(code: currency))
+    }
+}
+```
+
+Use `.equatable()` (or wrap in `EquatableView`) where the view is rendered to opt the
+comparison in:
+
+```swift
+PriceTag(amount: total, currency: "USD")
+    .equatable()
+```
+
+<Callout type="warn">
+
+This is a real tradeoff, not a free win. SwiftUI now runs your `==` on every update, and if
+the comparison is as expensive as the `body` it guards, you've added cost. Reach for it only
+when a view recomputes often with unchanged inputs **and** you've measured the `body` as
+expensive (heavy layout, big text rendering). For cheap views, the diff is already fast —
+adding `Equatable` is premature optimization.
+
+</Callout>
+
+<Callout type="rn">
+
+`Equatable` + `.equatable()` is `React.memo` with a custom comparator: skip the re-render
+when props are equal by your definition. Same caveat applies in both worlds — memoizing a
+trivial component costs more than it saves. Profile first, memoize the genuinely expensive
+nodes.
+
+</Callout>
+
+## Lazy containers for long content
+
+A `VStack`/`HStack` is **eager**: it builds every child immediately, which is correct and
+fast for a handful of views and wasteful for hundreds. For long, scrollable content use a
+lazy container — `List`, `LazyVStack`, or `LazyHStack` — which builds children only as they
+scroll into view.
+
+```swift
+// Eager: fine for short content, builds all 1000 up front if long
+ScrollView { VStack { ForEach(items) { ItemRow(item: $0) } } }
+
+// Lazy: builds rows on demand as they appear
+ScrollView { LazyVStack { ForEach(items) { ItemRow(item: $0) } } }
+```
+
+`List` is lazy *and* row-recycling by default, so for uniform rows it's almost always the
+right call — you also get separators, swipe actions, and selection for free. Pair it with
+stable `Identifiable` ids so recycling and diffing stay correct.
+
+<Callout type="warn">
+
+Don't put a `.navigationDestination(for:)` modifier *inside* a lazy container (`List`,
+`LazyVStack`). Lazy containers create child views only when on-screen, so a destination
+declared inside one may not exist when navigation needs it. Attach it outside the lazy
+container where the navigation stack can always see it.
+
+</Callout>
+
+<Callout type="note">
+
+Lazy isn't always faster. A `Grid` (eager) measures all cells to size rows/columns
+optimally; switching a small grid to `LazyVGrid` can *lose* layout quality for no real
+gain. Apple's own guidance: only move to a lazy grid if profiling shows a significant win.
+See [Grids & Scroll Views](/grids) for the grid containers.
+
+</Callout>
+
+## Async work and the main thread
+
+View `body`, `@Observable` mutations that drive UI, and the `@MainActor` are all the main
+thread — the thread that must stay free to hit 120fps. Anything heavy and synchronous there
+will hitch. Two rules: start view-bound async work with `.task` (not a raw `Task` in
+`onAppear`), and push CPU/IO work off the main actor.
+
+```swift
+struct ProfileView: View {
+    @State private var user: User?
+
+    var body: some View {
+        content
+            .task {                     // auto-cancels on disappear / identity change
+                user = try? await loadUser()
+            }
+    }
+}
+```
+
+`.task` ties the work's lifetime to the view: SwiftUI cancels it when the view disappears or
+its identity changes — no leaked requests updating a gone view. `onAppear { Task { ... } }`
+gives you none of that and is a common source of stale-update bugs. Use `.task(id:)` to
+restart when an input changes.
+
+For expensive computation, do it off the main actor and hop back only to assign UI state.
+And debounce high-frequency inputs (search text, sliders) so you don't recompute per
+keystroke:
+
+```swift
+.task(id: query) {
+    try? await Task.sleep(for: .milliseconds(300))   // debounce
+    guard !Task.isCancelled else { return }
+    results = await search(query)                    // search runs off the main actor
+}
+```
+
+<Callout type="rn">
+
+Same instinct as "don't block the JS thread." `.task` is `useEffect` with a built-in
+`AbortController` *and* cleanup tied to mount — when the component unmounts the request is
+cancelled for you. Moving heavy work off `@MainActor` is the Swift version of offloading
+from the JS thread (a worker, `InteractionManager`), except Swift gives you real parallelism
+to offload onto. Debouncing search is identical. See [Concurrency](/concurrency) for the
+isolation model.
+
+</Callout>
+
+## Images and drawing
+
+Images are the most common memory and scroll-performance sink. A photo decoded at full
+resolution into a tiny thumbnail wastes megabytes and CPU. **Downsample** large images to
+the size you actually display before handing them to SwiftUI:
+
+```swift
+func downsampled(_ url: URL, to pointSize: CGSize, scale: CGFloat) -> UIImage? {
+    let opts = [kCGImageSourceShouldCache: false] as CFDictionary
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, opts) else { return nil }
+    let maxDimension = max(pointSize.width, pointSize.height) * scale
+    let thumbOpts = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxDimension
+    ] as CFDictionary
+    guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts) else { return nil }
+    return UIImage(cgImage: cg)
+}
+```
+
+For remote images, `AsyncImage` handles loading and caching, and accepts a `transaction`
+for smooth fade-in. For heavy *drawing* — many shapes, gradients, blurs composited together
+— `.drawingGroup()` flattens the subtree into a single offscreen Metal-rendered image, and
+`Canvas` lets you draw imperatively in one pass instead of building hundreds of view nodes.
+
+```swift
+// Flatten a complex, expensive visual subtree into one rendered bitmap
+ComplexBadgeView()
+    .drawingGroup()
+
+// Or draw many primitives in a single pass with Canvas
+Canvas { context, size in
+    for point in dataPoints {
+        context.fill(Path(ellipseIn: rect(for: point)), with: .color(.blue))
+    }
+}
+```
+
+<Callout type="warn">
+
+`.drawingGroup()` is not a default-on optimization. It allocates an offscreen buffer and
+can *hurt* simple views or break certain effects. Use it only on genuinely heavy drawing
+subtrees, and confirm the win in a profile. Same for `Canvas` — reach for it when you'd
+otherwise create hundreds of `Shape` views.
+
+</Callout>
+
+<Callout type="rn">
+
+Downsampling is the native version of resizing images server-side or with a CDN transform
+before they reach a React Native `<Image>` — except here you control the decode directly.
+`.drawingGroup()` is loosely like promoting a layer to a texture / `shouldRasterize`. There's
+no real `Canvas` equivalent in RN core; you'd reach for `react-native-skia`, which is the
+same idea: draw many primitives in one GPU pass instead of many views.
+
+</Callout>
+
+## Avoid AnyView
+
+`AnyView` type-erases a view, which is occasionally necessary (heterogeneous arrays of
+views) but costs you: it **erases structural identity**, so SwiftUI can't see the concrete
+type across updates and loses much of its ability to diff efficiently. Conditionals wrapped
+in `AnyView` get torn down and rebuilt instead of updated in place.
+
+```swift
+// Avoid: erases type, defeats diffing
+func icon(for state: State) -> AnyView {
+    state == .loading ? AnyView(ProgressView()) : AnyView(Image(systemName: "checkmark"))
+}
+```
+
+Prefer `@ViewBuilder` — it preserves concrete types and lets `if`/`switch` produce a single
+typed view tree that SwiftUI diffs properly:
+
+```swift
+@ViewBuilder
+func icon(for state: State) -> some View {
+    switch state {
+    case .loading: ProgressView()
+    case .done:    Image(systemName: "checkmark")
+    }
+}
+```
+
+Use `Group` to apply a modifier to several views without erasing them, and let `some View`
+plus `@ViewBuilder` carry the type for you.
+
+<Callout type="rn">
+
+There's no direct RN analog because JSX is already dynamically typed — any component can sit
+anywhere. The lesson translates as: don't defeat the framework's identity tracking. The
+`AnyView` mistake rhymes with destroying React reconciliation by giving an element an
+unstable `key` or remounting unnecessarily — same outcome, lost diffing and extra
+mount/unmount work.
+
+</Callout>
+
+## Measuring
+
+Optimize against data, never vibes. The tools, in order of reach-for-first:
+
+- **`Self._printChanges()`** — call it at the top of `body` to log, in the console, *which*
+  dependency caused this view to recompute. The fastest way to answer "why did this
+  re-render?" and to catch over-invalidation.
+
+  ```swift
+  var body: some View {
+      let _ = Self._printChanges()   // prints what triggered this body
+      Text("Total: \(total)")
+  }
+  ```
+
+- **Instruments → Time Profiler** — find where main-thread time actually goes. If `body`,
+  formatting, or layout dominates, you've located the real cost.
+- **Instruments → SwiftUI instrument** — shows view body counts, update durations, and
+  long-running bodies, so you can spot views recomputing far more than they should.
+- **Instruments → Core Animation / Animation Hitches** — for dropped frames during scroll
+  and animation.
+
+The workflow: see a hitch or excess re-render, run `Self._printChanges()` to learn what's
+invalidating, confirm cost in the Time Profiler / SwiftUI instrument, then fix the root
+cause (narrow the dependency, move work out of `body`, fix identity). Re-measure to confirm.
+
+<Callout type="tip">
+
+`let _ = Self._printChanges()` is a debug-only diagnostic, not something to ship — it relies
+on private API. Strip these before release. It's invaluable during development for proving an
+`@Observable` property change is invalidating exactly the views you expect and no more.
+
+</Callout>
+
+<Callout type="rn">
+
+The mental model maps cleanly: `Self._printChanges()` is `why-did-you-render` for SwiftUI —
+it tells you which prop/dependency forced the update. The Time Profiler and SwiftUI
+instrument are the Hermes sampling profiler and React DevTools Profiler / Flipper flame
+graphs. FlatList tuning (`windowSize`, `getItemLayout`, `keyExtractor`, memoized `renderItem`)
+is the same fight as SwiftUI's lazy containers, stable ids, and `Equatable` rows. Different
+tools, identical discipline: measure the JS/main thread, fix the dependency, re-measure.
+
+</Callout>

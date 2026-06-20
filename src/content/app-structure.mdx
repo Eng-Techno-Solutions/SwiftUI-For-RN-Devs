@@ -1,0 +1,487 @@
+---
+title: "App Structure & Lifecycle"
+description: "The App protocol entry point, scenes, app-wide state, scenePhase lifecycle, AppStorage, and bridging to the UIKit AppDelegate."
+eyebrow: "Production"
+---
+
+A SwiftUI app has no `main()`, no `AppDelegate`, and no `Info.plist` storyboard wiring you
+maintain by hand. Instead the whole program is one struct conforming to the `App` protocol,
+marked `@main`, whose `body` is a *scene graph*. This page covers that entry point, the scene
+types, where app-wide state lives, the lifecycle hooks you react to, lightweight persistence,
+and the escape hatches back into the UIKit world.
+
+## The entry point — `@main` and the `App` protocol
+
+A SwiftUI app is a single value type conforming to `App`. The `@main` attribute marks it as the
+program's entry point — the compiler synthesizes `main()` for you. Its one requirement is a
+computed `body` returning `some Scene` (not `some View` — the top level is scenes, not views).
+
+```swift
+import SwiftUI
+
+@main
+struct TasksApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
+```
+
+That's the entire launch path. There is no `application(_:didFinishLaunchingWithOptions:)` to
+override, no `AppDelegate` class, no `SceneDelegate`. The framework reads your scene graph,
+instantiates the windows, and runs the loop. You only drop down to those UIKit objects when you
+need a callback SwiftUI doesn't surface — see [bridging](#bridging-to-the-uikit-lifecycle) below.
+
+<Callout type="rn">
+
+This replaces both your native entry and your JS root:
+
+```jsx
+// index.js
+import { AppRegistry } from 'react-native'
+import App from './App'
+AppRegistry.registerComponent('Tasks', () => App)
+```
+
+`@main struct TasksApp: App` is `AppRegistry.registerComponent` plus the root `App.tsx`
+component, fused. `var body: some Scene` is what you return from your root component — except the
+top level is *windows/scenes*, not views.
+
+</Callout>
+
+<Callout type="note">
+`some Scene` is an opaque return type — same `some View` mechanism from [Views](/views), one
+level up. A scene is a unit of the UI the system manages (creates, backgrounds, restores); a view
+is what's *inside* a scene.
+</Callout>
+
+## Scenes — `WindowGroup` and the others
+
+`body` returns a *scene*. The workhorse is `WindowGroup`: a template for a window whose content
+is your root view. On iPhone it's the single full-screen window; on iPad and Mac the user can
+open multiple windows from the *same* group, each with its own independent view state.
+
+```swift
+@main
+struct TasksApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
+```
+
+You can compose multiple scenes in one `body` using a scene builder, just like stacking views:
+
+```swift
+var body: some Scene {
+    WindowGroup {
+        ContentView()
+    }
+
+    #if os(macOS)
+    Settings {                 // the standard macOS preferences window
+        SettingsView()
+    }
+    #endif
+}
+```
+
+Other scene types you'll meet:
+
+| Scene | Use for |
+| --- | --- |
+| `WindowGroup` | the standard app window(s) — your default root |
+| `Settings` | the macOS Preferences window (opened with `SettingsLink`) |
+| `DocumentGroup` | document-based apps (open/save files, like a text editor) |
+| `MenuBarExtra` | a macOS menu-bar item with its own content |
+| `Window` | a single, non-duplicable window (macOS/iPadOS) |
+
+<Callout type="rn">
+React Native has no scene concept — you get one root view and that's it. Scenes are how the OS
+models *multiple windows of your app* (iPad Stage Manager, Mac multi-window) and special
+surfaces like the menu bar. On iPhone you'll use exactly one `WindowGroup` and rarely think
+about it.
+</Callout>
+
+## Where app-wide state lives
+
+App-wide state — the store every screen reads — is owned by the `App` struct itself. Create it
+with `@State` (yes, on the `App`, not just views) so the single instance survives across the
+app's life, then inject it into the scene's content with `.environment(...)`. Use an
+[`@Observable`](/state) class as the root model.
+
+```swift
+import SwiftUI
+import Observation
+
+@Observable
+final class AppModel {
+    var tasks: [Task] = []
+    var isSignedIn = false
+}
+
+@main
+struct TasksApp: App {
+    @State private var model = AppModel()       // owned for the app's lifetime
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environment(model)             // inject by type into the whole tree
+        }
+    }
+}
+```
+
+Any descendant reads it back by type — no prop threading:
+
+```swift
+struct ContentView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Text(model.isSignedIn ? "Welcome" : "Sign in")
+    }
+}
+```
+
+Because observation is per-property, only views that read a changed property re-render. See
+[Environment & Dependency Injection](/environment) for the full injection story and
+[State Management](/state) for the wrapper details.
+
+<Callout type="rn">
+
+This is your root provider, but the store *is* the app's state — there's no separate Redux/Zustand
+runtime:
+
+```jsx
+export default function App() {
+  return (
+    <AppModelProvider>
+      <RootNavigator />
+    </AppModelProvider>
+  )
+}
+```
+
+`@State private var model` on the `App` is the store held at the root; `.environment(model)` is
+`<Provider value={model}>`; `@Environment(AppModel.self)` is `useContext`. Keyed by type, so
+there's no context object to create.
+
+</Callout>
+
+<Callout type="warn">
+Own the root model with `@State` on the `App` — not as a global singleton or a bare `let`.
+`@State` is what keeps the *same* instance alive across the app's lifetime and makes its mutations
+drive re-renders. A global `let` works but loses SwiftUI's lifecycle ownership.
+</Callout>
+
+## Lifecycle — reacting to `scenePhase`
+
+There's no `componentDidMount` / `AppState` listener to register. The app's foreground/background
+state is the `\.scenePhase` environment value, an enum with three cases: `.active`, `.inactive`,
+and `.background`. Read it and react with `.onChange(of:)` — typically to save work or pause
+expensive activity when the app leaves the foreground.
+
+```swift
+@main
+struct TasksApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var model = AppModel()
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environment(model)
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .active:     model.resumeSync()
+            case .inactive:   break                 // transient: app switcher, incoming call
+            case .background: model.save()          // persist now — may be suspended soon
+            @unknown default: break
+            }
+        }
+    }
+}
+```
+
+`.active` means visible and receiving events; `.inactive` is a brief transition (app switcher,
+control center, an incoming call); `.background` means not visible and about to be suspended —
+your last reliable chance to flush state to disk. The `onChange` closure gives you `(oldValue,
+newValue)`; you can read `scenePhase` directly too.
+
+<Callout type="rn">
+
+In React Native you subscribe imperatively:
+
+```jsx
+useEffect(() => {
+  const sub = AppState.addEventListener('change', (state) => {
+    if (state === 'background') save()
+  })
+  return () => sub.remove()
+}, [])
+```
+
+SwiftUI's `\.scenePhase` is `AppState.currentState`, and `.onChange(of: scenePhase)` is the
+`'change'` listener — but declarative, with no manual subscribe/unsubscribe. RN's `active` /
+`background` / `inactive` map almost exactly onto `.active` / `.background` / `.inactive`.
+
+</Callout>
+
+<Callout type="note">
+`scenePhase` read on a *view* reflects that view's scene; read on the `App` it reflects the most
+active phase across all the app's scenes. For "the whole app went to background, save everything,"
+read it at the `App` level as shown.
+</Callout>
+
+## Persisted lightweight state — `@AppStorage` and `@SceneStorage`
+
+For small key-value state that must survive launches — settings, the last-selected tab, an
+onboarding flag — use `@AppStorage`. It's backed by `UserDefaults`, behaves like `@State`, and
+re-renders views automatically on change.
+
+```swift
+struct SettingsView: View {
+    @AppStorage("isDarkMode")     private var isDarkMode = false
+    @AppStorage("launchCount")    private var launchCount = 0
+    @AppStorage("preferredUnits") private var units = "metric"
+
+    var body: some View {
+        Form {
+            Toggle("Dark mode", isOn: $isDarkMode)   // $ binding persists on write
+            Picker("Units", selection: $units) {
+                Text("Metric").tag("metric")
+                Text("Imperial").tag("imperial")
+            }
+        }
+    }
+}
+```
+
+`@SceneStorage` is different: it's **UI restoration** state, persisted *per scene*. When the
+system kills a backgrounded app and the user returns, SwiftUI restores each scene's
+`@SceneStorage` values so the user lands where they left off (selected tab, scroll position,
+draft text). Keep it small and plist-compatible.
+
+```swift
+struct ContentView: View {
+    @SceneStorage("selectedTab") private var selectedTab = "home"
+
+    var body: some View {
+        TabView(selection: $selectedTab) {
+            HomeView().tag("home")
+            InboxView().tag("inbox")
+        }
+    }
+}
+```
+
+<Callout type="rn">
+`@AppStorage` is `AsyncStorage` / `MMKV` fused with `useState` — one declaration both reads the
+stored value and re-renders on change, no manual load/save effect. `@SceneStorage` has no RN
+analog: it's the OS restoring each window's transient UI after the app was evicted from memory.
+</Callout>
+
+<Callout type="warn">
+Neither is for real data. `@AppStorage` is for a handful of small settings; `@SceneStorage` is
+for UI restoration, *not* a data store. For models, files, or anything structured, use
+[Persistence](/persistence) (SwiftData / files).
+</Callout>
+
+## Bridging to the UIKit lifecycle
+
+Some platform callbacks — registering for push notifications, configuring third-party SDKs that
+need `didFinishLaunchingWithOptions`, handling device-token registration — only arrive through a
+classic `UIApplicationDelegate`. Write the delegate class, then attach it to your `App` with
+`@UIApplicationDelegateAdaptor`. SwiftUI instantiates and owns it.
+
+```swift
+import SwiftUI
+import UIKit
+
+class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions:
+            [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // register for push, configure analytics SDK, etc.
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        // send the token to your server
+    }
+}
+
+@main
+struct TasksApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+
+    var body: some Scene {
+        WindowGroup { ContentView() }
+    }
+}
+```
+
+If your delegate also conforms to `ObservableObject`, SwiftUI automatically adds it to the
+environment so views can read it.
+
+<Callout type="rn">
+This is the native side of your app — the iOS half of `AppDelegate.m` / `AppDelegate.swift` you'd
+edit by hand in a bare React Native project (for Firebase, push, deep-link setup). With SwiftUI
+you only reach for it when a needed callback isn't exposed declaratively; everything else stays in
+Swift land.
+</Callout>
+
+<Callout type="note">
+On macOS the equivalent is `@NSApplicationDelegateAdaptor`. You can also supply a
+`UIWindowSceneDelegate` through the adaptor when you need scene-level UIKit callbacks like
+app-shortcut handling.
+</Callout>
+
+## Deep links & URLs
+
+Incoming URLs — custom schemes (`tasks://`) and universal links (`https://example.com/...`) —
+arrive declaratively via `.onOpenURL`. Attach it to your root view; SwiftUI routes the URL to the
+appropriate scene and hands you the parsed `URL`.
+
+```swift
+struct ContentView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        TaskListView()
+            .onOpenURL { url in
+                // tasks://task/42  or  https://example.com/task/42
+                guard url.lastPathComponent.isEmpty == false,
+                      let id = Int(url.lastPathComponent) else { return }
+                model.openTask(id: id)
+            }
+    }
+}
+```
+
+Decode the `URL` into your own navigation state — push the right value onto a
+`NavigationPath`, switch tabs — and the UI follows, because [navigation](/navigation) is just
+state. To *open* a URL (hand off to the browser, Maps, etc.) read `@Environment(\.openURL)` and
+call it.
+
+<Callout type="rn">
+
+`.onOpenURL` is `Linking.addEventListener('url', handler)` plus `Linking.getInitialURL()`,
+unified into one declarative modifier:
+
+```jsx
+useEffect(() => {
+  const sub = Linking.addEventListener('url', ({ url }) => route(url))
+  Linking.getInitialURL().then(url => url && route(url))
+  return () => sub.remove()
+}, [])
+```
+
+Both cold-launch and warm-launch URLs come through the same closure. As in RN, the URL scheme and
+associated-domains (universal links) must be registered in your project config first.
+
+</Callout>
+
+## Opening windows & multiple scenes
+
+On iPad and Mac a user can run several windows of the same `WindowGroup`. To open one from code,
+give the group an `id` and call the `\.openWindow` environment action.
+
+```swift
+@main
+struct MailApp: App {
+    var body: some Scene {
+        WindowGroup(id: "mail-viewer") {
+            MailViewer()
+        }
+    }
+}
+
+struct NewViewerButton: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Open new viewer") {
+            openWindow(id: "mail-viewer")     // match the group's id
+        }
+    }
+}
+```
+
+You can also pass a value — `openWindow(value: someHashable)` — to open a window tied to specific
+data. On iPhone there's no second window, so this is an iPad/Mac concern; the call is simply
+inert where multi-window isn't supported.
+
+<Callout type="rn">
+React Native is single-window, so there's no equivalent at all. This is genuinely
+desktop/tablet territory — Stage Manager, Mac multi-window. Skip it for iPhone-only apps.
+</Callout>
+
+## A minimal but real app skeleton
+
+Tying the pieces together: a root `@Observable` model owned on the `App`, injected into the
+scene, lifecycle-driven saves on backgrounding, a persisted setting, an AppDelegate for push, and
+deep-link handling on the root view.
+
+```swift
+import SwiftUI
+import Observation
+
+@Observable
+final class AppModel {
+    var tasks: [Task] = []
+    func save()             { /* flush to disk */ }
+    func resumeSync()       { /* refresh from server */ }
+    func openTask(id: Int)  { /* drive navigation state */ }
+}
+
+class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions options:
+            [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // configure push / SDKs
+        return true
+    }
+}
+
+@main
+struct TasksApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var model = AppModel()
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environment(model)
+                .onOpenURL { url in
+                    if let id = Int(url.lastPathComponent) {
+                        model.openTask(id: id)
+                    }
+                }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { model.save() }
+        }
+    }
+}
+```
+
+Everything above is declarative: state at the root, injected down; lifecycle and URLs handled with
+modifiers; the AppDelegate present only for the one callback that needs it. From here, build out
+[navigation](/navigation), wire real [persistence](/persistence), and structure the layers in
+[Architecture](/architecture).

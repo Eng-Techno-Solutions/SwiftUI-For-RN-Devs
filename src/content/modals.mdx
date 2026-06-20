@@ -1,0 +1,410 @@
+---
+title: "Sheets, Alerts & Modals"
+description: "Presenting sheets, resizable detents, full-screen covers, popovers, alerts, and confirmation dialogs — all driven from state."
+eyebrow: "SwiftUI"
+---
+
+Every modal in SwiftUI is a *modifier* you attach to a view and drive from state — there's no
+imperative `Modal` element you conditionally render, and no `Alert.alert(...)` call you fire. You
+bind a `Bool` or an optional `Identifiable` value, describe the content, and SwiftUI shows and
+dismisses it for you. This page is the deep version of the modal section in
+[Navigation](/navigation): every presentation API, how to make sheets resize, how to dismiss them,
+and how to pass data back.
+
+## .sheet(isPresented:) — boolean-driven
+
+A sheet is a card that slides up over the current screen, keeping it partially visible behind. The
+simplest form binds a `Bool`: flip it to `true` and the sheet appears; SwiftUI sets it back to
+`false` when the user swipes it away.
+
+```swift
+struct ContentView: View {
+    @State private var showAdd = false
+
+    var body: some View {
+        Button("Add Task") { showAdd = true }
+            .sheet(isPresented: $showAdd) {
+                AddTaskView()
+            }
+    }
+}
+```
+
+The `content` closure builds the presented view. It's evaluated when the sheet appears, so the
+sheet's body isn't in your view tree until it's shown.
+
+<Callout type="rn">
+
+In React Native a modal is markup you conditionally render and toggle with a `visible` prop:
+
+```jsx
+const [showAdd, setShowAdd] = useState(false)
+
+<Modal visible={showAdd} onRequestClose={() => setShowAdd(false)}>
+  <AddTaskView />
+</Modal>
+```
+
+In SwiftUI the modal isn't in your layout — `.sheet(isPresented:)` is a modifier on whatever
+triggered it. You bind state instead of passing `visible`, and `onRequestClose` is handled for you
+(SwiftUI sets the binding back to `false` on swipe-dismiss).
+
+</Callout>
+
+## .sheet(item:) — Identifiable, item-driven
+
+When the sheet edits *a specific thing*, bind an optional `Identifiable` value instead of a `Bool`.
+The sheet is shown whenever the value is non-`nil`, and SwiftUI hands you the unwrapped value in the
+closure — no force-unwrap, no separate "selected item" state to keep in sync with a boolean.
+
+```swift
+struct TaskList: View {
+    @State private var editing: Task?        // Task is Identifiable
+
+    var body: some View {
+        List(store.tasks) { task in
+            Button(task.title) { editing = task }
+        }
+        .sheet(item: $editing) { task in      // task is the non-nil value
+            EditTaskView(task: task)
+        }
+    }
+}
+```
+
+Setting `editing = task` opens the sheet; setting `editing = nil` closes it. If you assign a
+*different* item while the sheet is up, SwiftUI dismisses the current one and presents the new
+value's content.
+
+<Callout type="tip">
+Prefer `.sheet(item:)` for any "edit / show details for *this* row" flow. The boolean approach
+forces you to carry two pieces of state — a `Bool` and a `selectedTask` — that can drift out of
+sync. The item form collapses them into one optional and guarantees the content always has its
+data.
+</Callout>
+
+<Callout type="rn">
+`.sheet(item:)` is the clean version of setting `selectedItem` state and conditionally rendering a
+`<Modal>` for it. The presence of the value *is* the visibility, and the unwrapped value is passed
+straight into the content — you never read a possibly-stale "currently selected" variable inside the
+modal.
+</Callout>
+
+## Resizable sheets — presentation detents
+
+By default a sheet covers the full height. `.presentationDetents` defines the resting heights it can
+snap to; give it more than one and the user can drag between them. Attach these modifiers to the
+sheet's *content*, not to the presenting view.
+
+```swift
+.sheet(isPresented: $showFilters) {
+    FiltersView()
+        .presentationDetents([.medium, .large])     // half height, then full
+        .presentationDragIndicator(.visible)        // the grabber handle
+}
+```
+
+Detents come in fixed and relative flavors. `.medium` is ~half the screen, `.large` is full height;
+`.height(200)` is an absolute point height; `.fraction(0.3)` is a proportion of the available space:
+
+```swift
+.presentationDetents([.height(200), .fraction(0.3), .medium, .large])
+```
+
+To track or drive the current detent, use the `selection:` overload with a
+`Binding<PresentationDetent>`. Setting it programmatically animates the sheet to that height:
+
+```swift
+@State private var detent: PresentationDetent = .medium
+
+.sheet(isPresented: $showFilters) {
+    FiltersView()
+        .presentationDetents([.medium, .large], selection: $detent)
+}
+```
+
+### Styling the presentation
+
+A handful of modifiers tune the sheet's chrome:
+
+```swift
+.sheet(isPresented: $show) {
+    DetailView()
+        .presentationDetents([.medium, .large])
+        .presentationCornerRadius(24)                       // sheet corner radius
+        .presentationBackground(.thinMaterial)              // blurred / custom background
+        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+}
+```
+
+`.presentationBackground` recolors the sheet itself (a `Material`, `Color`, or any view).
+`.presentationBackgroundInteraction(.enabled(upThrough:))` lets the user keep tapping the content
+*behind* the sheet while it sits at or below a given detent — the pattern Maps uses, where a
+half-height sheet floats over a still-interactive map. It defaults to `.automatic` (disabled), so
+the dimmed backdrop normally blocks touches.
+
+<Callout type="rn">
+`.presentationDetents([.medium, .large])` is the built-in equivalent of `@gorhom/bottom-sheet`'s
+`snapPoints`. `.fraction` and `.height` map onto percentage and fixed snap points; the drag
+indicator and snapping are free. `.presentationBackgroundInteraction` is the "non-modal bottom
+sheet" mode those libraries expose — interact with the map underneath while the sheet stays up.
+</Callout>
+
+<Callout type="warn" title="Detents need iOS 16+">
+`.presentationDetents` and friends are iOS 16+; `.presentationBackground`,
+`.presentationCornerRadius`, and `.presentationBackgroundInteraction` are iOS 16.4+. On earlier
+systems a sheet is always full-height. None of these apply to `.fullScreenCover`, which has no
+resting heights.
+</Callout>
+
+## .fullScreenCover — full-screen modal
+
+`.fullScreenCover` presents content that covers the *entire* screen with no card inset and no
+swipe-to-dismiss gesture. Use it when the modal is a self-contained flow the user shouldn't escape
+by accident — onboarding, a login wall, a full-screen media or camera view. It takes the same
+`isPresented:` and `item:` overloads as `.sheet`.
+
+```swift
+.fullScreenCover(isPresented: $isOnboarding) {
+    OnboardingFlow()
+}
+
+.fullScreenCover(item: $playingVideo) { video in
+    VideoPlayerView(video: video)
+}
+```
+
+Because there's no drag-to-dismiss, you *must* give the user a way out — wire a button to
+`@Environment(\.dismiss)` (see below).
+
+<Callout type="rn">
+`.fullScreenCover` is `<Modal presentationStyle="fullScreen">` / `animationType="slide"`. The key
+difference from `.sheet`: no interactive swipe-down, so you own the dismiss affordance. Presentation
+detents do nothing here — a cover is all-or-nothing.
+</Callout>
+
+## .popover — anchored bubble
+
+A `.popover` presents content in a bubble anchored to its source view, with an arrow pointing back
+at the trigger. It's a true popover on iPad and other *regular*-width environments; on a *compact*
+iPhone width it automatically degrades to a sheet, so the same code works everywhere.
+
+```swift
+Button("Info") { showInfo = true }
+    .popover(isPresented: $showInfo,
+             attachmentAnchor: .rect(.bounds),
+             arrowEdge: .top) {
+        InfoView()
+            .frame(minWidth: 240)
+            .padding()
+            .presentationCompactAdaptation(.popover)   // keep it a popover on iPhone
+    }
+```
+
+`attachmentAnchor` controls where the arrow attaches (default `.rect(.bounds)`); `arrowEdge` is the
+edge it points from. Give the content an explicit `minWidth` — a popover sizes to its content and
+will look cramped otherwise.
+
+<Callout type="note">
+If you want a popover to *stay* a popover on iPhone rather than adapt to a sheet, add
+`.presentationCompactAdaptation(.popover)` to the content. Use this sparingly — the default
+sheet-on-iPhone behavior is usually the right call for touch.
+</Callout>
+
+<Callout type="rn">
+There's no direct React Native equivalent in core — you'd reach for a community tooltip/popover
+library and position it by hand. SwiftUI handles anchoring, the arrow, and the iPad-vs-iPhone
+adaptation for you. Treat it as an iPad-first affordance that gracefully becomes a sheet on phones.
+</Callout>
+
+## Dismissing — @Environment(\.dismiss)
+
+To close a sheet or cover from *inside* the presented view, read the dismiss action from the
+environment and call it. The child doesn't need to know how it was presented — the same call closes
+a sheet, a cover, a popover, or pops a pushed screen.
+
+```swift
+struct EditTaskView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Form {
+            // fields…
+        }
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") { save(); dismiss() }
+            }
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }
+            }
+        }
+    }
+}
+```
+
+### Blocking accidental dismissal
+
+A sheet's swipe-down can lose unsaved work. `.interactiveDismissDisabled()` turns it off so the only
+way out is your explicit button. Pass a `Bool` to disable it conditionally — e.g. only when the form
+is dirty:
+
+```swift
+.sheet(isPresented: $showEditor) {
+    EditTaskView(task: task)
+        .interactiveDismissDisabled(hasUnsavedChanges)
+}
+```
+
+<Callout type="warn" title="Read dismiss inside the presented view">
+`dismiss` acts on the *current* presentation, so read `@Environment(\.dismiss)` **inside** the view
+that was presented. Declaring it in the parent and calling it from the sheet's content closure won't
+work — the action is scoped to the environment where you read it.
+</Callout>
+
+<Callout type="rn">
+`@Environment(\.dismiss)` is `navigation.goBack()` / closing a `<Modal>`, pulled from the environment
+instead of a `navigation` prop. `.interactiveDismissDisabled()` is `<Modal>`'s `onRequestClose`
+guard — but declarative: you state *when* dismissal is blocked rather than intercepting and
+re-showing.
+</Callout>
+
+## .alert — a single decision
+
+An `.alert` is a centered, blocking modal for one decision: confirm, acknowledge, or cancel. Bind a
+`Bool`, give it a title, and describe the buttons in the `actions` builder. A separate `message:`
+builds the body text. Every button dismisses the alert automatically after its action runs.
+
+```swift
+.alert("Delete task?", isPresented: $showDeleteAlert) {
+    Button("Delete", role: .destructive) { delete() }
+    Button("Cancel", role: .cancel) { }
+} message: {
+    Text("This can't be undone.")
+}
+```
+
+Button `role` drives styling and placement: `.destructive` renders red, `.cancel` is bolded and
+pinned. If you supply no `.cancel` button and no actions, the system adds a default "OK". On iOS,
+alert buttons must be `Text`-labelled `Button`s — other views are silently dropped.
+
+### Alert with a TextField (iOS 16+)
+
+The `actions` builder accepts `TextField` and `SecureField`, so an alert can capture a single quick
+input — a rename, a passcode — without a whole sheet:
+
+```swift
+@State private var showRename = false
+@State private var newName = ""
+
+.alert("Rename", isPresented: $showRename) {
+    TextField("New name", text: $newName)
+    Button("Save") { rename(to: newName) }
+    Button("Cancel", role: .cancel) { }
+} message: {
+    Text("Enter a new name for this item.")
+}
+```
+
+<Callout type="rn">
+
+`Alert.alert(title, message, buttons)` becomes a declarative modifier:
+
+```jsx
+Alert.alert("Delete task?", "This can't be undone.", [
+  { text: "Cancel", style: "cancel" },
+  { text: "Delete", style: "destructive", onPress: del },
+])
+```
+
+You set a `Bool` to `true` instead of calling a function, and `style: "destructive" / "cancel"`
+becomes `role: .destructive / .cancel`. The text-input alert (`Alert.prompt` on iOS) is just a
+`TextField` in the actions builder.
+
+</Callout>
+
+## .confirmationDialog — the action sheet
+
+`.confirmationDialog` is the action-sheet-style list of choices that slides up from the bottom (a
+centered popover on iPad). Reach for it when there are *several* actions rather than a single yes/no.
+Like alerts, it's boolean-driven and every button auto-dismisses.
+
+```swift
+.confirmationDialog("Sort tasks", isPresented: $showSort,
+                    titleVisibility: .visible) {
+    Button("By name")     { sort = .name }
+    Button("By due date") { sort = .dueDate }
+    Button("By priority") { sort = .priority }
+    Button("Delete all", role: .destructive) { deleteAll() }
+    Button("Cancel", role: .cancel) { }
+}
+```
+
+`titleVisibility` defaults to `.automatic` (the title often stays hidden); pass `.visible` to force
+it. A `.cancel`-role button replaces the system's default dismiss and is separated at the bottom;
+`.destructive` buttons render red. As with alerts, iOS only renders `Text`-labelled buttons here.
+
+<Callout type="rn">
+`.confirmationDialog` is `ActionSheetIOS.showActionSheetWithOptions`, declarative and cross-platform.
+Instead of passing an `options` array with `destructiveButtonIndex` / `cancelButtonIndex`, you list
+`Button`s and tag them with `role: .destructive` / `.cancel`. The system handles ordering and the
+separated cancel button.
+</Callout>
+
+## Passing data back
+
+Modals are children, so they communicate *up* the same way any SwiftUI view does: a `Binding`, an
+`@Observable` model, or a callback closure. Pick by who owns the truth.
+
+**Bind shared state.** Hand the modal a `Binding` and it edits the parent's value directly:
+
+```swift
+.sheet(isPresented: $showFilters) {
+    FiltersView(filters: $filters)        // FiltersView holds @Binding var filters
+}
+```
+
+**`.sheet(item:)` closure.** The item form gives the parent the value it presented; combine it with
+a callback for "save":
+
+```swift
+.sheet(item: $editing) { task in
+    EditTaskView(task: task) { updated in
+        store.update(updated)             // parent applies the result
+        editing = nil                     // and dismisses
+    }
+}
+```
+
+**`@Observable` model.** If both screens read the same model from the environment, the modal mutates
+it and the parent re-renders automatically — no plumbing needed. See [State](/state) and
+[Environment](/environment) for the data-flow tools behind all three.
+
+<Callout type="rn">
+This is the same "lift state up, pass a setter down" pattern as React. A `Binding` is a `[value,
+setValue]` pair fused into one connection; a callback closure is an `onSave` prop; a shared
+`@Observable` model is a context/store both screens read. There's no modal-specific callback channel
+— modals pass data back like any other child.
+</Callout>
+
+## Choosing the right presentation
+
+| You want | Use |
+| --- | --- |
+| A card over the current screen | `.sheet(isPresented:)` |
+| Edit / show details for a specific item | `.sheet(item:)` |
+| A bottom sheet that snaps to heights | `.sheet` + `.presentationDetents` |
+| A sheet floating over interactive content | `.presentationBackgroundInteraction(.enabled(upThrough:))` |
+| An inescapable full-screen flow | `.fullScreenCover` |
+| An anchored bubble (iPad-first) | `.popover` |
+| A single yes/no or acknowledgement | `.alert` |
+| A quick one-field input | `.alert` with a `TextField` |
+| A list of several actions | `.confirmationDialog` |
+| Close the current modal from inside | `@Environment(\.dismiss)` |
+| Block accidental swipe-dismiss | `.interactiveDismissDisabled()` |
+
+<Callout type="tip">
+Attach a presentation modifier *once* per presenting view. Stacking two `.sheet`s on the same view
+is a classic bug — the second silently wins. To present different content from one trigger, switch
+on an `enum` item with `.sheet(item:)`, or move the second modal onto a different view in the tree.
+</Callout>

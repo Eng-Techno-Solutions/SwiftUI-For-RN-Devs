@@ -15,6 +15,36 @@ translate each Swift/SwiftUI concept into its React or JavaScript equivalent. If
 you're *not* coming from RN, just skip them — the main text stands on its own.
 </Callout>
 
+## Swift vs SwiftUI
+
+Two different things, easy to conflate:
+
+- **Swift** is the *language* — created at Apple (announced 2014) and **open source** since
+  2015. It runs far beyond Apple platforms: Linux, Windows, and the server. Swift is to
+  SwiftUI what JavaScript is to React.
+- **SwiftUI** is a *UI framework* written in Swift, introduced in 2019 — **Apple-only and
+  closed source**. `import SwiftUI` gives you `View`, `NavigationStack`, `@State`, and the
+  rest. It's the declarative successor to UIKit (UIKit was imperative, like the vanilla DOM;
+  SwiftUI is declarative, like React).
+
+```jsx
+// language   : framework
+// JavaScript : React   ≈   Swift : SwiftUI
+```
+
+Because the language is portable, you can also write a **backend in Swift** — `Vapor` and
+`Hummingbird` are the main web frameworks, plus Apple's Swift AWS Lambda runtime — and share
+model types across client and server. The ecosystem is smaller than Node or Go, so weigh
+one-language-full-stack against that before committing.
+
+<Callout type="note" title="What ports and what doesn't">
+
+A SwiftUI app only runs on Apple platforms — the *UI* doesn't port. The Swift *code* underneath
+it (models, networking, business logic) does. That split is what makes server-side Swift and
+shared model types practical.
+
+</Callout>
+
 ## Start here
 
 Brand new to Swift? Read the language pages top to bottom, then move into SwiftUI.

@@ -1,0 +1,270 @@
+---
+title: "Access Control & Modules"
+description: "Swift's five access levels, the module boundary they're built on, and how to expose exactly what callers need and nothing more."
+eyebrow: "Swift Language"
+---
+
+Access control restricts which code can see and use a declaration, and it's enforced at compile time around a unit called a *module*. Where JavaScript only gives you ESM `export`/`import` to draw the public line, Swift has five named levels plus a `private(set)` modifier — a richer, fully compiler-checked vocabulary for designing APIs. This page covers what a module is, every level, and how to pick the tightest one that still compiles.
+
+## What a module is
+
+A **module** is a single unit of code distribution that's built and shipped together — and it's the boundary access control cares about. In practice a module is one of:
+
+- An **app target** — the executable you ship to the App Store.
+- A **framework** — a reusable library (e.g. your own `DesignSystem.framework`, or Apple's `SwiftUI`).
+- A **Swift Package (SPM) target** — the modern way to vend reusable code.
+
+Anything you bring in with `import` is a module. The whole point of access levels is to control what's visible *across* that boundary versus what stays a private implementation detail inside it:
+
+```swift
+import SwiftUI          // import the SwiftUI module
+import MyDesignSystem   // import your own framework/package
+```
+
+Within a module, a **source file** is the secondary boundary — it's what `fileprivate` and (partly) `private` key off of.
+
+<Callout type="rn">
+
+A Swift module is roughly an npm package — the thing you publish and others `import`. The difference: in JS, *every* file that isn't re-exported is effectively private to the package, and you choose what to surface from a single `index.js` barrel. Swift instead annotates each declaration with how far it reaches, and the compiler enforces it everywhere — not just at one entry point.
+
+</Callout>
+
+## The five access levels
+
+From most open to most restricted, Swift has `open`, `public`, `internal`, `fileprivate`, and `private`. `internal` is the default — leave a declaration unannotated and it's visible everywhere inside its own module but nowhere outside it.
+
+| Level | Visible to | Use when |
+| --- | --- | --- |
+| `open` | Any module; **subclassable / overridable** across modules | Class or member a *framework* consumer may subclass or override |
+| `public` | Any module; usable but **not** subclassable across modules | Your library's API surface that callers use as-is |
+| `internal` (default) | Anywhere in the **same module** | Almost everything — app code, internal helpers |
+| `fileprivate` | Anywhere in the **same source file** | Implementation shared by several types in one file |
+| `private` | The **enclosing declaration** and its extensions in the same file | Storage and helpers nobody else should touch |
+
+```swift
+open class Theme { /* subclassable from other modules */ }
+public struct Token { /* usable from other modules, not subclassable */ }
+internal func layout() { }          // default — `internal` is redundant to write
+fileprivate let cacheKey = "v1"     // visible to the whole file
+private var backing = 0             // visible to this type (and its same-file extensions)
+```
+
+`open` only applies to classes and their members — it's the only level that grants cross-module subclassing/overriding. For everything else (`struct`, `enum`, functions, properties), the top of the ladder you'll use is `public`.
+
+<Callout type="rn">
+
+There's no JS equivalent to having *five* gradations. ESM has exactly two states: exported or not. The closest mental map: `public`/`open` is `export`, `internal` is "not exported" (visible within the package via relative imports), and `fileprivate`/`private` are tighter-than-a-file scopes JS simply doesn't model at the language level.
+
+</Callout>
+
+## private vs fileprivate
+
+Both keep a declaration out of the rest of the module, but they differ on the *same-file* nuance. `private` limits visibility to the enclosing declaration **and any extension of that same type in the same file**. `fileprivate` opens it to the *entire* file, including other types.
+
+```swift
+struct Counter {
+    private var value = 0          // visible to Counter…
+
+    func bump() { value += 1 }
+}
+
+extension Counter {                // …and to its extensions in THIS file
+    var isZero: Bool { value == 0 }   // ✅ `private` reaches same-file extensions
+}
+
+struct Sibling {
+    func peek(_ c: Counter) -> Int {
+        // c.value                 // ❌ error: `private` — Sibling can't see it
+        0
+    }
+}
+```
+
+Switch `value` to `fileprivate` and `Sibling.peek` compiles, because `fileprivate` grants access to *anything* in the same file. That's the whole distinction: `private` is scoped to the type (plus its same-file extensions), `fileprivate` is scoped to the file.
+
+<Callout type="note">
+
+The "private reaches same-file extensions" rule landed in Swift 4 and is the reason you can keep a property `private` while still splitting a type across several `extension` blocks in one file. Put the extension in a *different* file and it loses access — that extension is now a separate file scope.
+
+</Callout>
+
+<Callout type="rn">
+
+This is finer-grained than anything in JS. TypeScript's `private`/`protected` are erased at compile time (you can still reach the field at runtime), and ES `#field` is a hard runtime-private but only ever scoped to the one class body — there's no "shared across the file" tier like `fileprivate`.
+
+</Callout>
+
+## private(set) — public read, private write
+
+Access control can be applied to a property's *setter* independently of its getter. Write the setter level in parentheses before `var` to expose a value for reading while keeping mutation internal:
+
+```swift
+public struct ScoreBoard {
+    public private(set) var score = 0    // anyone reads, only ScoreBoard writes
+
+    public mutating func award(_ points: Int) {
+        score += points                  // ✅ internal mutation is fine
+    }
+}
+
+var board = ScoreBoard()
+print(board.score)   // ✅ public read
+// board.score = 99  // ❌ error: setter is private
+```
+
+The setter level must be at least as restrictive as the getter. Common combos are `public private(set)` (public read, owner-only write) and `internal private(set)`. This is the idiomatic way to publish read-only state without writing a manual getter.
+
+<Callout type="rn">
+
+`private(set)` is what you reach for `Object.defineProperty(obj, 'score', { get })` to fake in JS, or a `readonly` field in TypeScript that's still mutable from inside the class. Swift gives you the asymmetric getter/setter access as a first-class, runtime-enforced feature.
+
+</Callout>
+
+## open vs public for classes
+
+For classes the difference between `public` and `open` is about **subclassing and overriding across module boundaries** — and it only matters once your code is in a separate framework or package.
+
+- `public` class: other modules can *use* it, but **cannot subclass** it. `public` members can be *called* but not *overridden* from outside.
+- `open` class: other modules can subclass it, and `open` members can be overridden.
+
+```swift
+open class Widget {              // consumers may subclass
+    open func render() { }       // …and override this
+    public func id() -> String { "w" }   // callable, NOT overridable outside the module
+}
+
+public final class Banner { }    // public + final: usable, never subclassable
+```
+
+Inside the *defining* module the distinction vanishes — you can always subclass and override your own `public` classes. The restriction is purely a cross-module guarantee: marking a class `public` (not `open`) lets a library author promise the class won't be extended by inheritance, so they can evolve it freely.
+
+<Callout type="tip">
+
+Default library classes to `public`, not `open`. Only promote to `open` when subclassing is an intended, supported extension point — once a class is `open` you've committed to its inheritance contract. `final` goes the other way: it forbids subclassing entirely (and lets the compiler devirtualize calls for speed).
+
+</Callout>
+
+## Members, extensions & protocols
+
+A type's own access level **caps** its members. A member can be *more* restrictive than its type, but never more open — declaring a `public` method on an `internal` struct doesn't leak the struct.
+
+```swift
+internal struct Repository {     // internal type…
+    public func fetch() { }      // …`public` here is effectively `internal`
+    private var cache: [String] = []
+}
+```
+
+By default members get `internal`, *except* members of a `public`/`open` type still default to `internal` — so you must explicitly mark each API member `public` to expose it. This is deliberate: a `public` type doesn't accidentally publish its whole surface.
+
+**Extensions** take the access level of what they extend, but you can set a default for all members by annotating the extension itself:
+
+```swift
+public struct Color { }
+
+public extension Color {         // every member below is `public` unless overridden
+    var hex: String { "#000" }
+    func lighten() -> Color { self }
+}
+```
+
+**Protocols** are the exception to the "members cap" rule: each requirement automatically adopts the *protocol's* access level — you can't (and don't) annotate individual requirements. A `public` protocol has `public` requirements; conformers must expose those members publicly.
+
+```swift
+public protocol Drawable {
+    func draw()                  // implicitly `public` — it's a public protocol
+}
+
+public struct Square: Drawable {
+    public func draw() { }       // must be `public` to satisfy the public requirement
+}
+```
+
+<Callout type="warn" title="A public protocol forces public conformance">
+
+If you make a protocol `public`, every conforming type must implement its requirements at `public` (or `open`) level. Forgetting `public` on the conformer's method is a common error: "method must be declared public because it matches a requirement in public protocol." Keep protocols `internal` unless they're genuinely part of your API.
+
+</Callout>
+
+## package access level
+
+Swift 5.9 added a sixth keyword, `package`, that sits between `public` and `internal`. A `package`-level declaration is visible to **all modules in the same Swift package**, but invisible to anything that *imports* the package from outside.
+
+```swift
+// In a multi-target SPM package:
+package struct InternalConfig {   // shared across the package's targets…
+    package var endpoint: URL
+}
+// …but a consumer that `import`s your package can't see InternalConfig.
+```
+
+This fills a real gap: before `package`, sharing a type across two targets of the same package forced you to make it `public`, which also leaked it to every external consumer. `package` lets a multi-target package share internals among its own modules while keeping its true public API minimal.
+
+<Callout type="note">
+
+`package` is defined by the *package boundary* the build system knows about, not the module — it spans multiple modules within one package. It requires Swift 5.9 / Xcode 15+ and SwiftPM (or another build system that declares package membership). For a single-target app you'll rarely need it; it shines in modularized codebases.
+
+</Callout>
+
+<Callout type="rn">
+
+`package` is like a monorepo's internal package that's published to your private registry scope but never to public npm — shared across your own workspaces, hidden from outside consumers. JS enforces this only by registry config and convention; Swift enforces it in the compiler.
+
+</Callout>
+
+## @testable import for tests
+
+Unit tests live in a *separate* test target — a different module — so by default they can only reach a target's `public` API. That would force you to make everything `public` just to test it. `@testable import` solves this: it elevates the imported module's `internal` declarations to be visible to the test file.
+
+```swift
+import Testing
+@testable import MyApp        // now `internal` symbols are reachable
+
+@Test func scoreStartsAtZero() {
+    let board = ScoreBoard()
+    #expect(board.score == 0)
+}
+```
+
+`@testable` exposes `internal` (and `package`) members; it does **not** unlock `private` or `fileprivate` — those stay invisible, by design. The target must be compiled with testing enabled (the default for the Debug configuration that tests run under).
+
+<Callout type="tip">
+
+Because `@testable` reaches `internal`, you usually don't need to widen access for testability — keep production code at `internal` and let the test target see it. See [Testing](/testing) for the full Swift Testing workflow with `@Test` and `#expect`.
+
+</Callout>
+
+## Practical guidance
+
+The governing rule is simple: **default to the most restrictive level that still compiles**, then widen only when a real caller needs more. Tight access keeps your APIs small, makes refactors safe, and lets the compiler optimize more aggressively.
+
+- **App code:** leave it `internal` (the default). Reach for `private` on stored properties and helpers that are pure implementation detail. You rarely need `public`/`open` in an app target — nothing imports it.
+- **Library / framework code:** every `public` symbol is a contract you have to keep. Start everything `internal`, then promote *only* the deliberate API surface to `public`. Use `package` for cross-target internals, and `open` only for intended subclass points.
+- **Mutation:** prefer `private(set)` over a plain `public var` whenever callers should read but not write.
+- **Protocols:** keep them `internal` unless they're part of the public API — a `public` protocol is a heavy commitment.
+
+```swift
+public struct Cache {            // ← deliberate API surface
+    public private(set) var count = 0       // public read, owner write
+    private var store: [String: Data] = []  // pure implementation detail
+
+    public init() { }                        // public types need an explicit public init
+
+    public mutating func insert(_ data: Data, for key: String) {
+        store[key] = data
+        count = store.count
+    }
+}
+```
+
+<Callout type="warn" title="public types need a public init">
+
+A `public` struct's *memberwise* initializer is only `internal`, so external callers can't construct it unless you write an explicit `public init`. This trips up everyone shipping their first framework: the type is public but won't instantiate from outside until you add the initializer.
+
+</Callout>
+
+<Callout type="rn">
+
+The JS instinct is to export liberally and trim later — but in JS an over-broad export is cheap to walk back. In a Swift framework, a `public` symbol is a published contract, so the cost is reversed: start closed and open up deliberately. Think of it as the opposite default from a barrel file that re-exports everything.
+
+</Callout>

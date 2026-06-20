@@ -68,6 +68,16 @@ NavigationStack {
 }
 ```
 
+<Callout type="note" title="What Color.self means">
+
+`for:` wants the **type itself** as a value, so you pass `Color.self` — a *metatype*.
+`Color` is the type, a `color` is an instance, and `Color.self` is "the type `Color`,
+handed over as data" so the stack can match pushed values by their type. Think cookie
+cutter (`Color`) vs. one cookie (`color`) vs. pointing at the cutter (`Color.self`).
+You'll meet the same `.self` in `type(of:)`, `as?` casts, and `String(describing:)`.
+
+</Callout>
+
 The value type must be `Hashable`. You can register multiple destinations for different types on
 the same stack — SwiftUI routes by the value's type:
 
@@ -163,6 +173,31 @@ the prominent slot), `.cancellationAction`, `.confirmationAction`, and `.bottomB
 `.toolbar` is your `screenOptions.headerLeft` / `headerRight`. Instead of passing header components
 through screen options, you declare the buttons inline on the screen content. `placement` is the
 declarative version of choosing left vs. right.
+
+</Callout>
+
+### Styling the bar
+
+Over a custom background, the default title and bar buttons can render unreadable. Three
+modifiers fix it. `.toolbarColorScheme` tells the bar to treat its background as light or
+dark — pass `.dark` and the system flips the title and buttons to light so they stay legible.
+`.toolbarBackground` sets the bar's material/color and its visibility:
+
+```swift
+content
+    .toolbarColorScheme(.dark, for: .navigationBar)   // dark bar => light title + buttons
+    .toolbarBackground(.blue, for: .navigationBar)    // bar background color/material
+    .toolbarBackground(.visible, for: .navigationBar) // stay opaque, not just after scroll
+```
+
+`for:` selects which bar — `.navigationBar`, `.tabBar`, or `.bottomBar`. This is scoped to the
+bar only; to switch the *whole* view hierarchy to dark, use `.preferredColorScheme(.dark)` instead.
+
+<Callout type="rn">
+
+`.toolbarColorScheme(.dark, for: .navigationBar)` is a stack screen's
+`headerTintColor: 'white'` paired with a dark `headerStyle.backgroundColor`. You set the bar's
+appearance declaratively on the screen content rather than through `screenOptions`.
 
 </Callout>
 

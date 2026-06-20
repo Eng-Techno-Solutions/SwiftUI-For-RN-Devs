@@ -1,14 +1,43 @@
-import { Suspense, lazy, useEffect, useMemo } from 'react'
+import { Suspense, lazy, useEffect, type ComponentType } from 'react'
 import { useParams, useLocation } from 'react-router-dom'
 import { pageLoaders } from '../pages'
 import { flatNav } from '../nav'
 import Pager from './Pager'
 
+// One stable lazy() per slug, cached at module scope. lazy() MUST live outside
+// render — created inside the component (e.g. in useMemo) it gets a fresh identity
+// on every navigation, so React keeps suspending and never commits the new page
+// (symptom: URL changes, content frozen). Wrapping each page lets its frontmatter
+// (eyebrow/title/lead) render from the same chunk as the body — no eager metadata.
+const pageCache: Record<string, ComponentType> = {}
+
+function getPage(slug: string): ComponentType | null {
+  const loader = pageLoaders[slug]
+  if (!loader) return null
+  if (!pageCache[slug]) {
+    pageCache[slug] = lazy(async () => {
+      const mod = await loader()
+      const { eyebrow, title, description } = mod.frontmatter
+      const Body = mod.default
+      const Wrapped = () => (
+        <>
+          {eyebrow && <div className="eyebrow">{eyebrow}</div>}
+          <h1>{title}</h1>
+          {description && <p className="lead">{description}</p>}
+          <Body />
+        </>
+      )
+      return { default: Wrapped }
+    })
+  }
+  return pageCache[slug]
+}
+
 export default function DocPage() {
   const { slug } = useParams()
   const key = slug ?? 'index'
   const location = useLocation()
-  const loader = pageLoaders[key]
+  const Page = getPage(key)
   const navItem = flatNav.find((i) => i.slug === key)
 
   useEffect(() => {
@@ -26,26 +55,6 @@ export default function DocPage() {
     }
     window.scrollTo(0, 0)
   }, [key, location.hash])
-
-  // Wrap the lazy page so its frontmatter (eyebrow/title/lead) renders from the
-  // same chunk as the body — keeps code-splitting intact, no eager metadata.
-  const Page = useMemo(() => {
-    if (!loader) return null
-    return lazy(async () => {
-      const mod = await loader()
-      const { eyebrow, title, description } = mod.frontmatter
-      const Body = mod.default
-      const Wrapped = () => (
-        <>
-          {eyebrow && <div className="eyebrow">{eyebrow}</div>}
-          <h1>{title}</h1>
-          {description && <p className="lead">{description}</p>}
-          <Body />
-        </>
-      )
-      return { default: Wrapped }
-    })
-  }, [loader])
 
   if (!Page) {
     return (
