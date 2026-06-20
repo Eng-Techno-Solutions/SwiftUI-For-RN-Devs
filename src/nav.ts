@@ -85,7 +85,10 @@ export const nav: NavGroup[] = [
   },
   {
     heading: 'Build It',
-    items: [{ slug: 'building-an-app', label: 'To-Do App' }],
+    items: [
+      { slug: 'building-an-app', label: 'To-Do App' },
+      { slug: 'building-movioo', label: 'Movies App' },
+    ],
   },
 ]
 

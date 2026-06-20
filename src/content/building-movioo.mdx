@@ -1,0 +1,533 @@
+---
+title: "Movies App"
+description: "A complete networked, persisted, multi-screen app — Movioo. Async API calls, @Observable view models, SwiftData favorites, navigation by value, theming, and reusable views, all wired together end to end."
+eyebrow: "Build It"
+---
+
+The [To-Do app](/building-an-app) was the capstone for a single screen with local persistence.
+**Movioo** is the next step up: a real, networked, multi-screen app that pulls movies from a
+live API, loads two screens of data, persists favorites with SwiftData, and navigates between
+tabs and a detail page. It's where every concept on the site shows up *at once* — and where the
+"indirect" supporting layers ([Theming](/theming), [Reusable Views](/reusable-views), a
+networking stack) earn their keep.
+
+We won't paste every line — the To-Do page already drills the build-along rhythm. This is the
+**architecture tour**: how a production-shaped app is layered, where each concept lives, and how
+data flows from a tap to the network and back to the screen.
+
+## What we're building
+
+A two-tab movies browser backed by [TMDB](https://www.themoviedb.org), a free movie API:
+
+- A **Home** tab with a horizontal "Trending" carousel and a vertical "Popular" grid.
+- A **detail screen** that shows what you already have instantly, then fetches richer data
+  (runtime, genres) and fills it in.
+- A **Favorites** tab where tapping a heart saves a movie to an on-device database — and the
+  list updates live, across tabs, with no manual refresh.
+- Pull-to-refresh, themed loading and error states, and a dark cinematic look.
+
+The whole thing is the [layered architecture](/architecture#the-layers) made concrete: a view
+never touches the network, a view model never touches the UI, and a service is the only thing
+that knows which endpoints exist.
+
+<Callout type="rn">
+This is the app you'd actually ship: a list screen hitting a REST API, a detail screen with a
+second request, and a local DB for favorites. Same shape as an RN app built on React Query +
+a navigator + WatermelonDB — we're rebuilding it with `async/await`, `@Observable`, and
+SwiftData instead.
+</Callout>
+
+## The shape of the app
+
+Organized by **feature**, not by type — everything for one screen sits together, and shared
+infrastructure lives in `Core/` and `Shared/`. This is the [feature-folder
+structure](/architecture#a-feature-folder-structure) at real-app scale:
+
+```
+Movioo/
+├─ MoviooApp.swift            @main — TabView + the SwiftData container
+├─ ContentView.swift          the two-tab root
+├─ Core/                      shared infrastructure, no UI
+│  ├─ Config/                   TMDBConfig (base URLs, key, image helpers)
+│  └─ Networking/               APIClient, Endpoint, APIError
+├─ Features/
+│  ├─ Movies/                   Models, MovieService, MovieListViewModel, Views
+│  ├─ MovieDetail/              MovieDetailViewModel, MovieDetailView
+│  └─ Favorites/                FavoriteMovie (@Model), FavoritesView, FavoriteButton
+└─ Shared/
+   ├─ Theme/                    Theme — design tokens
+   ├─ State/                    LoadState — idle/loading/loaded/failed
+   └─ Views/                    PosterImage, RatingBadge, SectionHeader, ErrorView
+```
+
+| Layer | Responsibility | File |
+| --- | --- | --- |
+| **View** | Render state, forward intent | `MovieListView` |
+| **ViewModel** | Hold state, decide *when* to load | `MovieListViewModel` |
+| **Service** | Know *which* API calls exist | `MovieService` |
+| **Client** | Make *any* request + decode | `APIClient` |
+| **Model** | Define the data shape | `Movie` |
+
+## The model
+
+A movie is a value type. `Codable` so it decodes from JSON for free, `Identifiable` so
+[lists and grids](/lists) track rows, and `Hashable` so it can be a
+[navigation value](/navigation). The computed properties derive display strings and image URLs
+without storing anything — see [Properties](/properties#computed-properties).
+
+```swift
+struct Movie: Codable, Identifiable, Hashable {
+    let id: Int
+    let title: String
+    let overview: String
+    let posterPath: String?        // JSON: "poster_path" — mapped automatically
+    let backdropPath: String?
+    let voteAverage: Double
+    let releaseDate: String?
+
+    // Computed: derived on the fly, never decoded or stored.
+    var posterURL: URL? { TMDBConfig.posterURL(path: posterPath) }
+    var ratingText: String { String(format: "%.1f", voteAverage) }
+    var year: String {
+        guard let releaseDate, releaseDate.count >= 4 else { return "—" }
+        return String(releaseDate.prefix(4))
+    }
+}
+```
+
+<Callout type="note">
+The JSON uses `poster_path`; the Swift property is `posterPath`. No manual `CodingKeys` —
+the decoder is configured with `.convertFromSnakeCase` (next section), so every snake_case key
+maps to its camelCase property automatically.
+</Callout>
+
+<Callout type="rn">
+This is your TypeScript `interface` plus `JSON.parse` validation in one declaration. The
+computed `posterURL`/`year`/`ratingText` are the little `formatRating(m)` helpers you'd scatter
+across components — except they live *on the model*, so every screen formats a movie the same
+way.
+</Callout>
+
+## The networking stack
+
+Four small files, each with one job. This is the part the To-Do app didn't have, and it's the
+backbone of any networked app — covered in depth in [Networking](/networking).
+
+**Config** is a [caseless-enum namespace](/theming#the-caseless-enum-as-a-namespace) — base
+URLs, the key, and image-URL helpers in one place:
+
+```swift
+enum TMDBConfig {
+    static let apiKey = "…"                                   // see the secrets warning below
+    static let baseURL = "https://api.themoviedb.org/3"
+    static let imageBaseURL = "https://image.tmdb.org/t/p"
+
+    static func posterURL(path: String?, width: String = "w500") -> URL? {
+        guard let path else { return nil }
+        return URL(string: "\(imageBaseURL)/\(width)\(path)")
+    }
+}
+```
+
+**Endpoint** describes one request — path + query items — and attaches the key in exactly one
+place, so the client never builds URLs by hand:
+
+```swift
+struct Endpoint {
+    let path: String
+    var queryItems: [URLQueryItem] = []
+
+    func url() throws -> URL {
+        guard !TMDBConfig.apiKey.isEmpty else { throw APIError.missingAPIKey }
+        var components = URLComponents(string: TMDBConfig.baseURL + path)
+        components?.queryItems = queryItems + [URLQueryItem(name: "api_key", value: TMDBConfig.apiKey)]
+        guard let url = components?.url else { throw APIError.invalidURL }
+        return url
+    }
+}
+
+extension Endpoint {                                          // factory methods → readable call sites
+    static func popularMovies(page: Int = 1) -> Endpoint {
+        Endpoint(path: "/movie/popular", queryItems: [URLQueryItem(name: "page", value: "\(page)")])
+    }
+    static func movieDetail(id: Int) -> Endpoint { Endpoint(path: "/movie/\(id)") }
+}
+```
+
+**APIClient** is one generic method that fetches any endpoint and decodes into whatever
+`Decodable` type the caller asks for — `<T: Decodable>` is the [generic](/generics):
+
+```swift
+struct APIClient {
+    private let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase       // poster_path → posterPath
+        return d
+    }()
+
+    nonisolated init() {}                                    // networking isn't tied to the main actor
+
+    func get<T: Decodable>(_ endpoint: Endpoint, as type: T.Type = T.self) async throws -> T {
+        let url = try endpoint.url()
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw APIError.requestFailed(statusCode: (response as? HTTPURLResponse)?.statusCode ?? -1)
+        }
+        return try decoder.decode(T.self, from: data)
+    }
+}
+```
+
+**APIError** models the exact failures as an [enum](/error-handling) conforming to
+`LocalizedError`, so the UI gets a clean message per case (`invalidURL`, `missingAPIKey`,
+`requestFailed`, `decodingFailed`, `transport`).
+
+Finally, **MovieService** is the feature-level layer that knows which endpoints exist and returns
+ready-to-use models. Views and view models talk to *this* — never to `URLSession` or `APIClient`:
+
+```swift
+struct MovieService {
+    private let client: APIClient
+    nonisolated init(client: APIClient = APIClient()) { self.client = client }
+
+    func popularMovies(page: Int = 1) async throws -> [Movie] {
+        let result: MoviePage = try await client.get(.popularMovies(page: page))
+        return result.results                               // unwrap the paged envelope
+    }
+    func movieDetail(id: Int) async throws -> MovieDetail {
+        try await client.get(.movieDetail(id: id))
+    }
+}
+```
+
+<Callout type="warn" title="The API key is hardcoded only for learning">
+`TMDBConfig.apiKey` holds a real key inline so the project runs in one step. **Don't do this in
+a shipping app** — it lives in git history forever. Move it to an `.xcconfig` file that's
+git-ignored and read it from `Info.plist`. See the secrets pattern in
+[Theming](/theming#the-same-pattern-for-config-and-constants).
+</Callout>
+
+<Callout type="rn">
+The split is the one you already draw: `TMDBConfig` ≈ `config.ts`, `Endpoint` factories ≈ your
+typed route builders, `APIClient.get<T>` ≈ a `fetch` wrapper that does `res.json()` and throws
+typed errors, `MovieService` ≈ your `api/movies.ts` module. The win over plain `fetch`: `Codable`
+verifies the response *shape at compile time*, so a typo in a field name fails the build, not
+the runtime.
+</Callout>
+
+## One state value, not three flags
+
+Every async screen is modeled with a single [enum](/state) instead of loose
+`isLoading`/`error`/`data` booleans that can contradict each other:
+
+```swift
+enum LoadState<Value> {
+    case idle
+    case loading
+    case loaded(Value)
+    case failed(String)
+}
+```
+
+The screen can only be in one state at a time, and the compiler forces the view to handle every
+case — no path to a blank screen. This is the [explicit-state pattern](/architecture#the-observable-view-model-pattern)
+from the architecture page, made generic over its payload.
+
+## The view model
+
+An [`@Observable`](/state) class, owned by the view via `@State`, holding the screen's state and
+the logic to fetch it. `@MainActor` guarantees every mutation lands on the main thread. The
+headline is `async let` — **both** requests fire in parallel, no [waterfall](/concurrency):
+
+```swift
+@MainActor
+@Observable
+final class MovieListViewModel {
+    private(set) var trending: [Movie] = []
+    private(set) var popular: [Movie] = []
+    private(set) var state: LoadState<Void> = .idle
+
+    private let service: MovieService
+    init(service: MovieService = MovieService()) { self.service = service }   // injectable for tests
+
+    func load() async {
+        state = .loading
+        do {
+            async let trendingTask = service.trendingMovies()    // both start now…
+            async let popularTask  = service.popularMovies()
+            let (t, p) = try await (trendingTask, popularTask)   // …awaited together
+            trending = t; popular = p
+            state = .loaded(())
+        } catch {
+            state = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+    }
+}
+```
+
+<Callout type="note">
+`async let` is the no-waterfall win in one keyword. Two sequential `await`s would take
+time(trending) + time(popular); `async let` overlaps them, so total ≈ the slower of the two. The
+default-valued `init` lets a screen write `MovieListViewModel()` while a test injects a fake
+`MovieService` — [dependency injection](/architecture#dependency-injection), applied lightly.
+</Callout>
+
+<Callout type="rn">
+This is a per-screen Zustand store with automatic, per-property subscriptions. `async let … ;
+await (a, b)` is `Promise.all([a, b])` — fire both, await together. `@MainActor` removes the
+"don't setState from a background thread" class of bug entirely: the assignment back to `state`
+is hopped onto the main actor for you.
+</Callout>
+
+## The Home screen
+
+The view owns the model with `@State`, kicks off the load with `.task` (runs on appear,
+auto-cancels on disappear), and `switch`es over the single state — no `if isLoading / else if
+error` ladder. Both the carousel and the grid navigate with a `Movie` *value*, so one
+`navigationDestination` handles taps from either ([Navigation](/navigation)):
+
+```swift
+struct MovieListView: View {
+    @State private var viewModel = MovieListViewModel()       // stable instance across re-renders
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Theme.background.ignoresSafeArea()             // a color is a View — fills the screen
+                content
+            }
+            .navigationTitle("Movioo")
+            .navigationDestination(for: Movie.self) { movie in
+                MovieDetailView(movie: movie)                 // one destination, both sections
+            }
+        }
+        .task { if case .idle = viewModel.state { await viewModel.load() } }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch viewModel.state {
+        case .idle, .loading:
+            ProgressView().tint(Theme.accent)
+        case .failed(let message):
+            ErrorView(message: message) { Task { await viewModel.load() } }   // reusable error + retry
+        case .loaded:
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    trendingSection                          // horizontal carousel
+                    popularSection                           // LazyVGrid
+                }
+            }
+            .refreshable { await viewModel.load() }          // pull-to-refresh
+        }
+    }
+}
+```
+
+Each section is a [computed `some View`](/architecture#keeping-views-small) built from the
+[reusable views](/reusable-views) — `SectionHeader`, and `NavigationLink(value:)` wrapping a
+`MovieCard` or `FeaturedCard`. The `Popular` grid uses a [`LazyVGrid`](/grids) so cells render
+on scroll; the `Trending` carousel is a horizontal [`ScrollView`](/lists).
+
+<Callout type="warn">
+Own the view model with `@State`, never a plain `let` or an inline `MovieListViewModel()` in
+`body`. A SwiftUI `View` is a struct recreated on every render; `@State` storage persists across
+those recreations, so the model is created **once** and survives. A `let` would rebuild it — and
+re-fire the network — on every re-render.
+</Callout>
+
+## Theming and reusable views in action
+
+The look is centralized. `Theme` holds the [design tokens](/theming); the screens just read them
+(`Theme.background`, `Theme.accent`, `Theme.cardCornerRadius`). And the repeated UI is wrapped
+once into [reusable views](/reusable-views) — `PosterImage` (an `AsyncImage` with a themed spinner
+and broken-image fallback), `RatingBadge`, `SectionHeader`, `ErrorView`. `MovieCard` composes
+them with an `overlay`:
+
+```swift
+struct MovieCard: View {
+    let movie: Movie
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            PosterImage(url: movie.posterURL)
+                .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.cardCornerRadius))
+                .overlay(alignment: .topLeading) { RatingBadge(rating: movie.ratingText).padding(8) }
+            Text(movie.title).font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary).lineLimit(1)
+        }
+    }
+}
+```
+
+That's the layering top to bottom: tokens → tiny wrappers → composite card → screen. Change the
+accent in one file and every badge, button, and selected tab follows.
+
+## The detail screen
+
+The detail view gets the `Movie` it already has, so the **header renders instantly with no
+spinner**, then fires a *second* request for the richer `MovieDetail` (runtime, genres) and fills
+those in when they arrive. "Show what you have, then enrich" feels fast:
+
+```swift
+struct MovieDetailView: View {
+    let movie: Movie                                         // already in hand
+    @State private var viewModel = MovieDetailViewModel()
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading) {
+                header                                       // backdrop + FavoriteButton, shown immediately
+                details                                      // switches on viewModel.state for the extras
+            }
+        }
+        .task { await viewModel.load(id: movie.id) }         // fetch the rich detail on open
+    }
+}
+```
+
+If that second request fails, the screen still shows the overview it already had — a graceful
+[error path](/error-handling), not a blank page. The `metaRow` shows runtime only once the detail
+has `.loaded`, reading it straight out of the state enum.
+
+## Favorites with SwiftData
+
+This is the persistence lesson, and it's three pieces — covered fully in
+[Persistence](/persistence).
+
+**① Mark the data persistable.** A `class` annotated `@Model`; every stored property becomes a
+database column. `@Attribute(.unique)` rejects duplicate saves. It stores a *copy* of the fields
+(not just the id) so favorites work offline:
+
+```swift
+@Model
+final class FavoriteMovie {
+    @Attribute(.unique) var id: Int
+    var title: String
+    var posterPath: String?
+    var voteAverage: Double
+    var savedAt: Date
+    // init(movie:) copies fields in; `asMovie` rebuilds a plain Movie back out.
+}
+```
+
+**② Create the database once** at the app root with `.modelContainer(for:)` (next section).
+
+**③ Read and write from any view.** Write with `@Environment(\.modelContext)`; read with a
+**live** `@Query`. The heart toggles the database, and SwiftData autosaves — no `save()`:
+
+```swift
+struct FavoriteButton: View {
+    let movie: Movie
+    @Environment(\.modelContext) private var context        // the write handle
+    @Query private var favorites: [FavoriteMovie]           // a LIVE read
+
+    private var saved: FavoriteMovie? { favorites.first { $0.id == movie.id } }
+
+    var body: some View {
+        Button { toggle() } label: {
+            Image(systemName: saved == nil ? "heart" : "heart.fill")
+                .foregroundStyle(saved == nil ? Theme.textPrimary : .red)
+        }
+    }
+    private func toggle() {
+        if let saved { context.delete(saved) } else { context.insert(FavoriteMovie(movie: movie)) }
+    }
+}
+```
+
+The Favorites tab reads the same database with a sorted `@Query` and converts each saved record
+back to a `Movie` via `asMovie`, so it reuses the **exact same** `MovieCard` and detail screen as
+Home:
+
+```swift
+@Query(sort: \FavoriteMovie.savedAt, order: .reverse) private var favorites: [FavoriteMovie]
+```
+
+<Callout type="note" title="The live-query magic">
+`@Query` isn't a one-time fetch — it's a subscription. Tap the heart on the detail screen → the
+database changes → the Favorites tab re-renders instantly, even though it's a different tab with
+no shared state object wired up. The database *is* the single source of truth, and every `@Query`
+watching it updates together.
+</Callout>
+
+<Callout type="rn">
+`@Model` ≈ a WatermelonDB/Realm model; `@Query` ≈ a reactive observable query that re-renders on
+change; `context.insert/delete` ≈ `db.write(() => …)`. The difference from `AsyncStorage`: this is
+typed, queryable, sortable, and *reactive* — no manual "reload the list after saving."
+</Callout>
+
+## The entry point
+
+The `@main` struct builds the two-tab root and **creates the database in one line**. The
+app-wide accent and forced dark scheme are set here too ([Theming](/theming),
+[App Structure](/app-structure), [Tabs](/tabs)):
+
+```swift
+@main
+struct MoviooApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+        .modelContainer(for: FavoriteMovie.self)   // the whole DB — one line
+    }
+}
+
+struct ContentView: View {
+    var body: some View {
+        TabView {
+            Tab("Home", systemImage: "film") { MovieListView() }
+            Tab("Favorites", systemImage: "heart") { FavoritesView() }
+        }
+        .tint(Theme.accent)                        // app-wide accent
+        .preferredColorScheme(.dark)               // cinematic dark look
+    }
+}
+```
+
+`.modelContainer(for:)` registers the `@Model` type and stands up the on-device store; after this
+line, *any* view can use `@Query` and `@Environment(\.modelContext)`. That single line is what
+makes favorites persist across launches.
+
+## Trace the data flow
+
+The whole app is the [unidirectional loop](/architecture#unidirectional-data-flow) — state down,
+events up — running over a network and a database. Trace opening Home:
+
+```
+MovieListView appears
+  → .task → viewModel.load()                 state = .loading  → ProgressView
+     → async let trending + popular          (both requests in parallel)
+        → service → client.get(endpoint)     URL built + key attached, bytes fetched (await)
+        → JSONDecoder                       JSON → [Movie]  (snake_case mapped, shape checked)
+     → trending/popular assigned             state = .loaded  → re-render
+  → ScrollView shows carousel + grid         built from reusable views + Theme tokens
+```
+
+Now trace favoriting from the detail screen: tap `FavoriteButton` → `context.insert(...)` →
+SwiftData autosaves → every `@Query` watching `FavoriteMovie` re-runs → the heart fills **and**
+the Favorites tab gains a row, simultaneously, with no code connecting the two. State in, UI out,
+persistence reactive on the side.
+
+<Callout type="rn">
+End to end this is the architecture you already know — API module, per-screen store, reactive
+local DB, a navigator — expressed in Swift. `@Observable` is your store, `.task` is your data
+`useEffect`, `async let` is `Promise.all`, `NavigationLink(value:)` + `navigationDestination` is
+typed navigation, and `@Query` is a reactive DB hook. You knew the shape; this app is the syntax.
+</Callout>
+
+## Where to go next
+
+Movioo is a working v1. Extend it with the rest of the reference:
+
+- **Search tab** — add a `/search/movie?query=` endpoint, a `SearchViewModel`, and a
+  `.searchable` field. Reuses `MovieCard` and the detail screen as-is. See [Controls](/controls).
+- **Pagination** — load more popular movies near the bottom of the grid (`MoviePage.totalPages`
+  is already decoded). See [Lists](/lists) and [Concurrency](/concurrency).
+- **`#Predicate` queries** — replace the in-memory `.first { }` in `FavoriteButton` with a
+  filtered `@Query` that matches in the database itself. See [Persistence](/persistence).
+- **Move the key to `.xcconfig`** — git-ignore the secret and read it from `Info.plist`. See
+  [Theming](/theming#the-same-pattern-for-config-and-constants).
+- **Test the view model** — inject a mock `MovieService` and assert the `LoadState` transitions
+  without rendering a view. See [Testing](/testing).
