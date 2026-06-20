@@ -29,6 +29,7 @@
   --code-border: #30363d;
   --code-chrome: #2d333b;
   --code-chrome-fg: #adbac7;
+  --code-fg: #e6edf3; /* github-dark-default foreground — applied to plaintext/untokenized text */
 
   --mono: 'SF Mono', 'JetBrains Mono', 'Fira Code', ui-monospace, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
@@ -372,6 +373,7 @@ figcaption[data-rehype-pretty-code-title] + .code-wrap pre {
   border-radius: var(--radius);
   padding: 38px 20px 18px;
   background: var(--code-bg);
+  color: var(--code-fg);
   font-size: 13.5px;
   line-height: 1.6;
   overflow-x: auto;

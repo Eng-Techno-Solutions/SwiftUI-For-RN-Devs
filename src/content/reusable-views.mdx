@@ -1,0 +1,217 @@
+---
+title: "Reusable Views"
+description: "The Shared/Views folder — wrapping a system view once so every screen gets the same behavior, and building a small in-app component library out of tiny view structs."
+eyebrow: "SwiftUI"
+---
+
+Every real app grows a `Shared/Views/` folder full of small, unglamorous view structs — a
+poster image, a rating pill, a section header, an error screen. None of them is a *feature*;
+they're the "indirect" UI plumbing that features are built out of. Getting this layer right is
+mostly one habit: **wrap a thing once, reuse it everywhere**, so behavior and styling live in a
+single place instead of being copy-pasted across screens. This page is about that layer — how it
+differs from extracting a subview, and the patterns the shared components tend to follow.
+
+This is the cross-cutting cousin of [Keeping views small](/architecture#keeping-views-small):
+that section is about splitting *one screen* into subviews for readability and re-render
+granularity. This is about views shared across *many* screens — your own tiny component library.
+
+## Wrap a system view once
+
+The highest-value reusable views are thin wrappers around a built-in SwiftUI view that needs
+the same boilerplate every time you use it. The textbook case is `AsyncImage`: SwiftUI's
+download-and-show-an-image view. Used raw, every call site has to handle the loading spinner and
+the broken-image fallback — so you write that `switch` once and never again:
+
+```swift
+import SwiftUI
+
+/// Reusable async image with a themed placeholder + failure state.
+struct PosterImage: View {
+    let url: URL?
+    var contentMode: ContentMode = .fill
+
+    var body: some View {
+        AsyncImage(url: url) { phase in
+            switch phase {
+            case .empty:                       // still downloading
+                ZStack { Theme.card; ProgressView().tint(Theme.textSecondary) }
+            case .success(let image):          // done
+                image.resizable().aspectRatio(contentMode: contentMode)
+            case .failure:                     // no image / network error
+                ZStack {
+                    Theme.card
+                    Image(systemName: "film")
+                        .font(.largeTitle)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            @unknown default:
+                Theme.card
+            }
+        }
+    }
+}
+```
+
+Now any screen drops in `PosterImage(url: movie.posterURL)` and automatically gets the themed
+spinner and the same broken-image placeholder. The loading/error handling exists in exactly one
+file. Change the placeholder once and every poster in the app updates.
+
+<Callout type="rn">
+This is the wrapper component you already build around `<Image>` — a `<CachedImage>` or
+`<Avatar>` that bakes in the loading skeleton and the fallback so call sites don't repeat them.
+`AsyncImage`'s `phase` switch is the `onLoad`/`onError` handling you'd centralize in that
+wrapper. Same instinct, fewer moving parts — no third-party image lib needed for the common
+case.
+</Callout>
+
+## Tiny views are the right size
+
+Coming from a framework where a component carries real overhead, the instinct is to keep view
+structs "substantial." Drop that instinct. A reusable SwiftUI view can be a handful of lines and
+that's not just acceptable — it's the norm. A rating pill is a real, nameable component:
+
+```swift
+/// Small star + rating pill shown on top of posters.
+struct RatingBadge: View {
+    let rating: String
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "star.fill").font(.system(size: 10))
+            Text(rating).font(.system(size: 12, weight: .semibold))
+        }
+        .foregroundStyle(Theme.accent)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(.black.opacity(0.55), in: Capsule())
+    }
+}
+
+/// Reusable section title, e.g. "Trending This Week".
+struct SectionHeader: View {
+    let title: String
+    var body: some View {
+        Text(title)
+            .font(.title2.bold())
+            .foregroundStyle(Theme.textPrimary)
+            .padding(.horizontal)
+    }
+}
+```
+
+The win isn't just deduplication — it's that `SectionHeader(title: "Popular")` reads as *intent*
+at the call site, where an inline `Text(…).font(.title2.bold())…` reads as *implementation*. The
+name is the documentation. And because each is its own view, it re-renders independently of
+whatever surrounds it.
+
+<Callout type="note">
+Extracting a view in SwiftUI is essentially free — there's no measurable runtime cost to a
+deeper view tree, and a small view re-renders on its own rather than dragging its siblings with
+it. So the usual "is this worth a component?" calculus barely applies: if it has a name and
+appears twice, make it a view.
+</Callout>
+
+## The shape of a good reusable view
+
+Across a shared-views folder the same conventions keep showing up. They're what make a component
+genuinely reusable rather than secretly coupled to one screen:
+
+- **Inputs are plain `let` properties**, not view models. A reusable view takes the data it
+  renders (`let rating: String`) and nothing more — no service, no `@Observable`, no fetching.
+  It's pure presentation, so it works identically in the Home tab, the Favorites tab, and an
+  Xcode preview.
+- **Sensible defaults via `var` with a value.** `var contentMode: ContentMode = .fill` lets
+  callers omit the common case and override the rare one — Swift's answer to default props.
+- **Callbacks are closures passed in.** A component that needs to *do* something on tap takes
+  the action as a parameter rather than knowing what to do itself:
+
+```swift
+/// Full-screen error state with a retry button.
+struct ErrorView: View {
+    let message: String
+    let retry: () -> Void          // the screen decides what "retry" means
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.largeTitle).foregroundStyle(Theme.accent)
+            Text(message)
+                .font(.callout).foregroundStyle(Theme.textSecondary)
+                .multilineTextAlignment(.center)
+            Button("Try Again", action: retry)
+                .buttonStyle(.borderedProminent).tint(Theme.accent)
+        }
+        .padding(32)
+    }
+}
+```
+
+`ErrorView` knows how to *look*; the screen that uses it knows what *retrying* means and hands
+that in: `ErrorView(message: msg) { Task { await viewModel.load() } }`. The component stays
+ignorant of any one screen's logic, which is exactly what lets every screen reuse it.
+
+<Callout type="rn">
+`let` inputs are props; `var x = default` is a default prop; `let retry: () -> Void` is an
+`onRetry` callback prop. The discipline is identical to a presentational component in React —
+data and callbacks down, no business logic or data fetching inside. A reusable view that
+fetches its own data is the SwiftUI version of a "smart" component leaking into your design
+system.
+</Callout>
+
+## Compose them with overlays
+
+Reusable views get *combined*, not just placed in rows. SwiftUI's `overlay` lets you stack one
+component on another with alignment, which is how a poster card layers a rating badge onto an
+image without absolute-positioning math:
+
+```swift
+struct MovieCard: View {
+    let movie: Movie
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            PosterImage(url: movie.posterURL)
+                .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.cardCornerRadius))
+                .overlay(alignment: .topLeading) {
+                    RatingBadge(rating: movie.ratingText).padding(8)   // floats on the poster
+                }
+            Text(movie.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+        }
+    }
+}
+```
+
+`MovieCard` is itself reusable — Home and Favorites both render it — and it's assembled entirely
+from smaller reusable views plus `Theme` tokens. That's the layering: tokens at the bottom, tiny
+wrappers above them, composite components above those, screens at the top. Each layer only knows
+about the one below.
+
+<Callout type="tip">
+Keep a view in its feature folder until a *second* feature needs it, then promote it to
+`Shared/Views/`. Premature sharing couples unrelated features through a component that's still
+changing shape. `MovieCard` lives with Movies until Favorites reuses it; a generic `PosterImage`
+is shared from the start because it's obviously cross-cutting. Let the second use case pull a
+view into the shared layer — don't push it there speculatively.
+</Callout>
+
+## Previewing them in isolation
+
+A reusable view that takes plain inputs is trivial to preview on its own — no app, no network,
+no navigation. That fast feedback loop is half the reason to keep components small and
+data-free:
+
+```swift
+#Preview {
+    RatingBadge(rating: "8.1")
+        .padding()
+        .background(Theme.background)
+}
+```
+
+Because the view has no dependencies to stand up, the preview renders instantly and you can
+iterate on the pixels without launching the whole app. A component you can't preview in two
+lines is usually a component that's secretly coupled to something it shouldn't be.
+
+<Callout type="rn">
+This is your Storybook story — render the component in isolation with sample props to design and
+QA it without the rest of the app. Xcode `#Preview` is Storybook built into the editor, with
+live reload; the easier it is to write the preview, the cleaner the component's inputs are.
+</Callout>

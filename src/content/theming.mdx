@@ -1,0 +1,233 @@
+---
+title: "Theming & Design Tokens"
+description: "The caseless-enum namespace pattern — one Theme file of colors and sizes you read everywhere, plus the same trick for config constants and the right way to keep secrets out of git."
+eyebrow: "SwiftUI"
+---
+
+SwiftUI has no built-in theme object. There's no `ThemeProvider`, no `createTheme()`, no
+design-token system shipped in the framework. What real apps do instead is dead simple and
+worth learning early, because you'll see it in almost every codebase: collect your colors and
+sizes into **one type of static constants** and read them everywhere. The idiomatic container
+for that type is a **caseless `enum`** — the "indirect" file (`Theme.swift`, `Constants.swift`,
+`Config.swift`) that no screen is *about* but every screen depends on.
+
+## The caseless enum as a namespace
+
+A Swift `enum` with no `case`s can't be instantiated — there are no values to make. That sounds
+useless until you realize it's exactly what you want for a bag of constants: a pure namespace
+that nobody can accidentally create an instance of.
+
+```swift
+import SwiftUI
+
+/// App-wide design tokens (colors, sizes).
+enum Theme {
+    static let background = Color(red: 0.06, green: 0.07, blue: 0.09)   // near-black
+    static let card = Color(red: 0.12, green: 0.13, blue: 0.16)         // surface
+    static let accent = Color(red: 0.98, green: 0.78, blue: 0.20)       // amber/gold
+    static let textPrimary = Color.white
+    static let textSecondary = Color.white.opacity(0.65)
+
+    static let cardCornerRadius: CGFloat = 16
+}
+```
+
+Every member is `static`, so you read them on the type itself — `Theme.accent`, never
+`Theme().accent`. There's no instance to pass around, no init to call, no shared mutable
+state. It's the closest Swift gets to a module of exported constants.
+
+<Callout type="rn">
+This is your `theme.ts` exporting `export const colors = { … }`, except the wrapper is a
+caseless `enum` instead of a plain object. Same job — centralize the values so you re-skin the
+whole app by editing one file — but Swift's version is namespaced (`Theme.accent`) and
+impossible to mutate at runtime, so no screen can sneak in a one-off override.
+</Callout>
+
+### Why `enum` and not `struct` or `class`
+
+You *could* write `struct Theme { static let accent = … }` and it would work. The reason the
+community converged on `enum` is a small but real guarantee:
+
+```swift
+struct ConfigStruct { static let value = 1 }
+enum  ConfigEnum   { static let value = 1 }
+
+let a = ConfigStruct()   // ✅ compiles — an empty, pointless instance you didn't want
+let b = ConfigEnum()     // ❌ compile error: 'ConfigEnum' cannot be constructed
+```
+
+A caseless `enum` makes "this is a namespace, not a thing you instantiate" a **compiler-enforced**
+fact rather than a convention you hope people follow. That's the whole appeal — it documents
+intent in a way the compiler backs up. The deeper mechanics of `static` type properties live in
+[Properties](/properties#type-properties-static-and-class).
+
+<Callout type="note">
+`static let` members are computed lazily, exactly once, on first access — and that's
+thread-safe with no work from you. So a `Color` token costs nothing until something reads it,
+and reading `Theme.accent` from any thread is safe.
+</Callout>
+
+## Reading tokens at the call site
+
+Tokens are only useful if consuming them is frictionless. In SwiftUI you feed them straight into
+the styling modifiers — `foregroundStyle`, `background`, `tint`, `fill` — anywhere a `Color` or
+`CGFloat` is expected:
+
+```swift
+struct SectionHeader: View {
+    let title: String
+    var body: some View {
+        Text(title)
+            .font(.title2.bold())
+            .foregroundStyle(Theme.textPrimary)   // color token
+            .padding(.horizontal)
+    }
+}
+
+struct Card: View {
+    var body: some View {
+        content
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardCornerRadius))
+            //          ^ color token              ^ size token
+    }
+}
+```
+
+Because a `Color` is itself a `View`, a token can also be used directly as a background fill —
+`Theme.background.ignoresSafeArea()` paints the whole screen in one line, no `Rectangle()`
+needed.
+
+<Callout type="tip">
+Keep tokens *semantic*, not literal. Name them for their role (`accent`, `textSecondary`,
+`card`) not their value (`amber`, `gray65`, `darkBlue`). When the brand color changes from amber
+to teal you edit one line and every `Theme.accent` follows — but only if call sites asked for
+"the accent," not "amber."
+</Callout>
+
+## Theming the whole app at once
+
+Some styling is set once at the root and cascades down the view tree, so you don't repeat it on
+every screen. Two you'll reach for immediately:
+
+```swift
+TabView {
+    Tab("Home", systemImage: "film") { MovieListView() }
+    Tab("Favorites", systemImage: "heart") { FavoritesView() }
+}
+.tint(Theme.accent)              // app-wide accent: selected tabs, buttons, links
+.preferredColorScheme(.dark)     // force dark — the app's cinematic look
+```
+
+`.tint` sets the default accent for interactive elements below it (selected tab icons, button
+labels, links). `.preferredColorScheme(.dark)` locks the app to dark mode regardless of the
+system setting — right when your design only has a dark skin. Drop it if you want to follow the
+user's system appearance instead.
+
+<Callout type="rn">
+`.tint` at the root is like setting a theme color in your navigation/theme provider once;
+`.preferredColorScheme(.dark)` is forcing `Appearance.dark` instead of reading the system
+scheme. Both cascade to descendants the same way a Context value does — set high, read low, no
+prop drilling.
+</Callout>
+
+### Adapting to light and dark automatically
+
+A hardcoded `Color.white` looks wrong in light mode. If you support both schemes, define tokens
+that resolve *per scheme* instead of to a fixed value. The cleanest source is an **asset
+catalog color set** with "Any" and "Dark" appearances — reference it by name and it switches for
+free:
+
+```swift
+enum Theme {
+    static let background = Color("Background")   // resolves per appearance from Assets
+    static let accent = Color("Accent")
+}
+```
+
+For a code-only token, build the `Color` from a `UIColor` that picks by trait collection:
+
+```swift
+static let textPrimary = Color(uiColor: UIColor { traits in
+    traits.userInterfaceStyle == .dark ? .white : .black
+})
+```
+
+Either way the *call site never changes* — views keep reading `Theme.textPrimary`, and the
+right value resolves at render time. That's the payoff of the indirection: appearance logic
+lives in the token, not scattered across screens. More on color sets in
+[Assets](/assets).
+
+## The same pattern for config and constants
+
+Design tokens are the most common use, but the caseless-enum namespace fits any bag of
+app-wide constants — API base URLs, keys, layout metrics, feature flags. A networking config
+file is the same shape as `Theme`, just holding strings and helper functions instead of colors:
+
+```swift
+enum APIConfig {
+    static let baseURL = "https://api.example.com/v3"
+    static let imageBaseURL = "https://images.example.com"
+
+    /// Helpers belong here too — building a URL is config logic, not view logic.
+    static func imageURL(path: String?, width: String = "w500") -> URL? {
+        guard let path else { return nil }
+        return URL(string: "\(imageBaseURL)/\(width)\(path)")
+    }
+}
+```
+
+Putting the URL-building helper *on the config enum* keeps every screen from re-implementing
+string concatenation, and means a backend URL change touches exactly one file — the same
+single-source-of-truth win as the color tokens.
+
+<Callout type="warn" title="Don't ship secrets in a constants file">
+A real API key or token does **not** belong in a committed `enum`, even though it's tempting
+because it's so convenient. Hardcoding it means it's in your git history forever. The standard
+fix is an **`.xcconfig` file** that's listed in `.gitignore`, with the value surfaced through
+`Info.plist` and read at runtime:
+
+```swift
+enum Secrets {
+    static let apiKey: String = {
+        guard let key = Bundle.main.object(forInfoDictionaryKey: "API_KEY") as? String,
+              !key.isEmpty else {
+            fatalError("API_KEY missing — add it to Secrets.xcconfig")
+        }
+        return key
+    }()
+}
+```
+
+The namespace pattern stays identical; only the *source* of the value moves out of source
+control. Hardcoding a key is acceptable only for a throwaway learning project.
+</Callout>
+
+<Callout type="rn">
+`APIConfig` is your `config.ts` of exported constants; the `Secrets` enum reading from
+`Info.plist` is `process.env.API_KEY` fed by a git-ignored `.env`. Same separation — committed
+config vs. ignored secrets — with the same rule: the key never lands in the repo.
+</Callout>
+
+## When a plain value is enough
+
+Don't tokenize everything on day one. A one-off `spacing: 16` inside a single view is fine as a
+literal — promote it to `Theme` only when the *same* value appears in several places and you'd
+want them to change together. The point of a token is shared meaning; a number used once has no
+meaning to share. Start with literals, extract to `Theme` when duplication shows up.
+
+| You have… | Use |
+| --- | --- |
+| A color/size repeated across screens | a `static` token on `Theme` |
+| App-wide accent, forced color scheme | `.tint` / `.preferredColorScheme` at the root |
+| Light + dark that must differ | an asset color set, or a trait-resolving `Color` |
+| API URLs, layout metrics, flags | a caseless `enum` namespace (`APIConfig`) |
+| A secret key or token | `.xcconfig` + `Info.plist`, never a committed constant |
+| A number used in exactly one place | a plain literal — don't over-tokenize |
+
+<Callout type="rn">
+The whole mental model maps cleanly: caseless `enum` ≈ a module of exported constants,
+`Theme` ≈ your `theme.ts`, `APIConfig` ≈ `config.ts`, `.tint`/`.preferredColorScheme` ≈
+ThemeProvider defaults, asset color sets ≈ CSS variables that flip on `prefers-color-scheme`.
+The one new habit is reaching for `enum` (not a `const` object) as the container — for the
+can't-instantiate guarantee you don't get in JS.
+</Callout>

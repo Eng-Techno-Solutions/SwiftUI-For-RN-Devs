@@ -45,6 +45,7 @@ export const nav: NavGroup[] = [
       { slug: 'layout', label: 'Layout' },
       { slug: 'lists', label: 'Lists & ScrollViews' },
       { slug: 'grids', label: 'Grids & Scroll Views' },
+      { slug: 'theming', label: 'Theming & Design Tokens' },
     ],
   },
   {
@@ -52,6 +53,7 @@ export const nav: NavGroup[] = [
     items: [
       { slug: 'controls', label: 'Controls & Input' },
       { slug: 'components', label: 'Component Catalog' },
+      { slug: 'reusable-views', label: 'Reusable Views' },
       { slug: 'gestures', label: 'Gestures' },
       { slug: 'modals', label: 'Sheets & Modals' },
       { slug: 'navigation', label: 'Navigation' },
