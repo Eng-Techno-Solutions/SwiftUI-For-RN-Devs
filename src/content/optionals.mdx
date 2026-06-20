@@ -1,0 +1,367 @@
+---
+title: "Optionals"
+description: "Swift's type-safe model for absent values — how nil works, how to unwrap safely, and how it maps to JS null/undefined."
+eyebrow: "Swift Language"
+---
+
+In JavaScript, any value can secretly be `null` or `undefined`, and you find out at
+runtime. Swift moves that uncertainty into the type system: a value is either guaranteed
+to exist, or it's an **optional** that the compiler forces you to handle. This is the
+single most important concept to master early — almost every Swift API speaks in optionals.
+
+## What an optional actually is
+
+An optional is the enum `Optional<Wrapped>`, with two cases: `some(Wrapped)` holding a
+value, or `none` meaning no value. The trailing `?` is just sugar — `String?` is exactly
+`Optional<String>`, and `nil` is exactly `Optional.none`.
+
+```swift
+var a: Optional<String> = .some("Ada")   // the real type
+var b: String? = "Ada"                    // identical, with sugar
+var c: String? = nil                      // .none — the absence of a value
+```
+
+The key idea: **`nil` is not a value you can store in a normal variable** — it's the
+empty case of an optional. A non-optional `String` can *never* be `nil`, so Swift has no
+implicit null. If the type isn't optional, the compiler guarantees a value is there.
+
+<Callout type="rn">
+
+In TypeScript you model absence with a union: `string | null | undefined`. Swift collapses
+both of JS's "nothing" values into one concept:
+
+```jsx
+let name: string | null = null   // TS: null and undefined are separate footguns
+```
+
+```swift
+var name: String? = nil          // one well-defined "absent" case
+```
+
+There's no `undefined` vs `null` distinction to trip over, and you can't accidentally read
+a property off `nil` at runtime — the compiler won't let the value through unwrapped.
+
+</Callout>
+
+## Declaring optionals and assigning nil
+
+Add `?` to any type to make it optional. Only an optional can hold `nil`; assigning `nil`
+to a non-optional is a compile error.
+
+```swift
+var nickname: String? = nil    // starts empty
+nickname = "Ace"               // now holds a value
+nickname = nil                 // back to empty — allowed
+
+let score: Int? = 5            // Int? is a DIFFERENT type from Int
+var count: Int = 0
+// count = nil                 // ❌ compile error: Int can never be nil
+```
+
+An optional declared without a value defaults to `nil`; a non-optional must be initialized
+before use. Because `String?` and `String` are distinct types, you cannot pass one where
+the other is expected — you must *unwrap* the optional first.
+
+<Callout type="note">
+
+The compiler treats `String?` as a wrapper, not an alias. `"hi".count` works, but
+`someOptionalString.count` does not — you have to get the `String` out of the box first.
+The rest of this page is the toolbox for doing that.
+
+</Callout>
+
+## Force unwrap `!` — and why it crashes
+
+The `!` operator force-unwraps: it asserts "there's definitely a value here, give it to me
+as a non-optional." If you're wrong and it's `nil`, the program **traps and crashes**.
+
+```swift
+var nickname: String? = "Ace"
+let name = nickname!     // "Ace" — fine, value was present
+
+nickname = nil
+let boom = nickname!     // 💥 runtime crash: "Unexpectedly found nil"
+```
+
+It crashes because there's no `String` to return — force-unwrap has no fallback path, so
+the only thing Swift can do at `nil` is abort. This is *intentional*: it converts a
+silent logic error into a loud, immediate one.
+
+<Callout type="warn" title="Avoid force unwrap">
+
+`!` is the equivalent of TS's non-null assertion `value!`, except TS only silences the
+compiler while Swift actually traps at runtime. Reach for `!` only when `nil` would mean a
+genuine programmer bug (a broken invariant). For anything that can legitimately be absent —
+user input, network data, parsing — use the safe unwrapping below.
+
+</Callout>
+
+## Optional binding: `if let` and `guard let`
+
+Optional binding safely pulls the value out into a new, non-optional constant. If the
+optional is `nil`, the bound branch simply doesn't run.
+
+```swift
+var nickname: String? = "Ace"
+
+if let name = nickname {
+    // `name` is a plain String here, guaranteed to exist
+    print("Hello, \(name)")
+} else {
+    print("No nickname")
+}
+```
+
+Since Swift 5.7 there's a **shorthand**: when you'd bind to the same name, drop the
+`= nickname`. `if let nickname` unwraps `nickname` into a non-optional of the same name,
+scoped to the block.
+
+```swift
+if let nickname {
+    print(nickname.uppercased())   // shorthand — same as `if let nickname = nickname`
+}
+```
+
+You can bind multiple optionals (and add boolean conditions) in one statement, separated by
+commas — all must succeed for the body to run:
+
+```swift
+if let first = firstName, let last = lastName, first != last {
+    print("\(first) \(last)")
+}
+```
+
+### guard let for early exit
+
+`guard let` unwraps and **bails out** if the value is missing. Its `else` block must leave
+the current scope (`return`, `break`, `continue`, or `throw`). The win: the unwrapped value
+stays usable for the *rest* of the function, keeping the happy path un-indented.
+
+```swift
+func greet(_ nickname: String?) {
+    guard let nickname else {           // 5.7 shorthand works here too
+        print("nobody to greet")
+        return                          // guard MUST exit scope
+    }
+    // `nickname` is a non-optional String from here to the end of the function
+    print("Hi \(nickname)")
+}
+```
+
+<Callout type="rn">
+
+`guard` is the early-return pattern you already write in JS:
+
+```jsx
+function greet(name) {
+  if (!name) return
+  console.log(`Hi ${name}`)
+}
+```
+
+The difference: Swift's `guard let` doesn't just check — it *unwraps* `name` into a
+non-optional for the whole rest of the function, and the compiler enforces that the `else`
+actually exits.
+
+</Callout>
+
+| Use | When |
+| --- | --- |
+| `if let` | You only need the value inside a small block; both branches matter |
+| `guard let` | Validating inputs at the top of a function; bail early, keep the body flat |
+
+## Nil-coalescing `??`
+
+`??` supplies a default when the optional is `nil`, producing a non-optional result. The
+default is only evaluated when needed (short-circuit), just like JS.
+
+```swift
+let display = nickname ?? "Anonymous"   // String — never nil
+
+// Chained defaults: fall through until one is non-nil
+let label = customTitle ?? cachedTitle ?? "Untitled"
+```
+
+If the left side is non-`nil`, you get its unwrapped value; otherwise you get the right
+side. `??` and a fallback is the idiomatic alternative to force-unwrapping.
+
+<Callout type="rn">
+
+`??` is identical to modern JavaScript's nullish coalescing — it only falls back on `nil`,
+not on falsy-but-valid values like `0` or `""`:
+
+```jsx
+const label = customTitle ?? cachedTitle ?? "Untitled"
+```
+
+```swift
+let label = customTitle ?? cachedTitle ?? "Untitled"
+```
+
+</Callout>
+
+## Optional chaining `?.`
+
+`?.` calls a property, method, or subscript only if the optional is non-`nil`; otherwise the
+whole expression short-circuits to `nil`. The result is *always* optional — even
+`someString?.count` is `Int?`, because the call might not have happened.
+
+```swift
+let length = nickname?.count               // Int?  — nil if nickname is nil
+let upper  = user?.profile?.name?.uppercased()   // String? — nil if any link is nil
+let first  = scores?.first                 // optional subscript/property access
+user?.profile?.refresh()                   // method call is skipped entirely if nil
+```
+
+Chaining composes cleanly with the tools above — short-circuit, then default or bind:
+
+```swift
+let initial = user?.name?.first.map(String.init) ?? "?"
+
+if let city = airports["DUB"]?.city {      // subscript returns optional, then chain
+    print(city)
+}
+```
+
+<Callout type="rn">
+
+`?.` is exactly JS optional chaining. Any `nil` link collapses the whole chain to `nil`
+instead of throwing:
+
+```jsx
+const length = nickname?.length            // undefined if nickname is nullish
+```
+
+```swift
+let length = nickname?.count               // nil if nickname is nil
+```
+
+</Callout>
+
+## map and flatMap on optionals
+
+Optionals have functional transforms so you can operate on the wrapped value without
+manually binding. `map` applies a closure if there's a value, leaving `nil` untouched.
+
+```swift
+let age: Int? = 36
+let nextYear = age.map { $0 + 1 }          // Int?  — 37, or nil if age was nil
+let label = nickname.map { "@\($0)" }      // String? — "@Ace", or nil
+```
+
+`flatMap` is for closures that *themselves* return an optional — it avoids the nested
+`Int??` you'd otherwise get from `map`. The classic case is chained conversions that can
+fail:
+
+```swift
+let raw: String? = "42"
+let parsedMap = raw.map { Int($0) }        // Int??  — double optional (Int() returns Int?)
+let parsed = raw.flatMap { Int($0) }       // Int?   — flattened, the version you want
+```
+
+<Callout type="rn">
+
+This is the same `?.` chaining instinct in functional form. `optional.map(fn)` is "run `fn`
+if a value exists, else stay `nil`" — like `value != null ? fn(value) : null`, but type-safe
+and without the manual null check. Use `flatMap` when `fn` can itself produce nothing.
+
+</Callout>
+
+## Implicitly unwrapped optionals `Type!`
+
+Declaring a type with a trailing `!` makes an **implicitly unwrapped optional**: it's still
+an optional under the hood (it can be `nil`), but Swift auto-unwraps it on every use, so you
+read it like a plain value. If it's `nil` when accessed, it crashes — same trap as force
+unwrap.
+
+```swift
+var assumedString: String! = "definitely set up before first use"
+let plain: String = assumedString          // auto-unwrapped, no `!` needed
+assumedString = nil
+let crash = assumedString.count            // 💥 same trap as force unwrap
+```
+
+The legitimate use is narrow: a value that's `nil` for a brief, well-defined window during
+setup, then guaranteed non-`nil` for its entire lifetime. The canonical example is a UIKit
+`@IBOutlet`, which is `nil` until the view loads, then always connected:
+
+```swift
+@IBOutlet var titleLabel: UILabel!         // nil until the nib loads, then always set
+```
+
+<Callout type="warn" title="Use sparingly">
+
+`Type!` trades safety for convenience — every access is a hidden force unwrap. In modern
+SwiftUI code you almost never need it; prefer a real optional plus `if let`/`guard let`, or
+a proper non-optional initialized in `init`. Treat `!` (both the operator and the
+declaration) as a smell that deserves a second look.
+
+</Callout>
+
+## Optionals in comparisons, params, and returns
+
+You can compare an optional directly against `nil` or against a wrapped value — Swift lifts
+the comparison automatically, no unwrapping required:
+
+```swift
+if nickname != nil { /* has a value */ }
+if score == 5 { /* true only if score is .some(5) */ }
+```
+
+Optionals are first-class in function signatures. An optional **parameter** models "this
+argument may be absent" (and can default to `nil`); an optional **return** models "this may
+produce nothing" — which is how failable lookups and parsers report failure.
+
+```swift
+func find(id: Int?) -> User? {             // optional in and out
+    guard let id else { return nil }       // no id → nothing to find
+    return database[id]                     // dictionary subscript already returns User?
+}
+
+func parsePort(_ text: String) -> Int? {    // returns nil on bad input, no throw needed
+    Int(text)
+}
+```
+
+<Callout type="rn">
+
+An optional return type is Swift's structured version of "this function might return
+`null`." Because the type says `User?`, every caller is *forced* by the compiler to handle
+the empty case — you can't forget the way you can in JS:
+
+```jsx
+const u = find(id)          // could be null — nothing makes you check
+```
+
+```swift
+guard let u = find(id: id) else { return }  // compiler insists you handle nil
+```
+
+</Callout>
+
+## Common pitfalls
+
+**Reflexive force-unwrapping.** `let x = dict[key]!` works until the key is missing, then
+crashes in production. Default it (`dict[key] ?? fallback`) or bind it (`if let x = dict[key]`).
+
+**Double optionals.** Calls that return an optional, wrapped again, produce `Int??` or
+`String??`. They show up from `optional.map { thatReturnsOptional }` or a `[String: Int?]`
+subscript. Flatten with `flatMap`, or chain two `??`:
+
+```swift
+let nested: Int?? = .some(.none)           // outer has a value; inner is nil
+let value = nested ?? nil ?? 0             // peel both layers to a default
+let flat = raw.flatMap { Int($0) }         // better: avoid the double optional entirely
+```
+
+**Comparing across optionality.** `??` on a non-optional left side is pointless (and Swift
+warns); `?.` always yields an optional, so don't forget to unwrap or default the *result*.
+
+<Callout type="tip">
+
+Rule of thumb: model real absence with `?`, unwrap with `if let`/`guard let`, default with
+`??`, reach across nested values with `?.`, and keep `!` (operator and `Type!`) for the rare
+case where `nil` would genuinely be a bug. Master those five and you've mastered Swift's null
+story — see [Swift Basics](/swift-basics) for the surrounding syntax.
+
+</Callout>

@@ -1,0 +1,484 @@
+---
+title: "Layout"
+description: "Stacks, spacers, frames, and grids — the flexbox you already know, with different names and a couple of inverted instincts."
+eyebrow: "SwiftUI"
+---
+
+SwiftUI layout is flexbox with the serial numbers filed off. You compose `VStack`,
+`HStack`, and `ZStack` instead of `flexDirection`, and you stretch with `Spacer` and
+`.frame` instead of `flex: 1`. The model is declarative and constraint-based: a parent
+proposes a size, each child reports back the size it wants, and the parent positions it.
+There are no percentage widths — and a few of your flexbox reflexes are flipped.
+
+## The three stacks
+
+Every layout starts with a stack. They map almost one-to-one onto flexbox containers:
+
+```swift
+VStack { /* children */ }   // vertical   — flexDirection: "column"
+HStack { /* children */ }   // horizontal — flexDirection: "row"
+ZStack { /* children */ }   // depth      — layered back-to-front
+```
+
+Unlike a flexbox container, a stack **shrinks to fit its content** by default — it claims
+no extra space until a `Spacer` or a `.frame` tells it to. You compose them freely; a
+typical screen is stacks inside stacks.
+
+```swift
+VStack {
+    HStack {
+        Image(systemName: "person.circle")
+        Text("Ada Lovelace")
+    }
+    Text("Mathematician")
+}
+```
+
+<Callout type="rn">
+
+`VStack`/`HStack` are your flexbox column/row. `ZStack` has no flexbox equivalent — it
+layers children front-to-back like stacked `position: absolute` elements, ideal for a
+badge over an avatar or a gradient behind text.
+
+```jsx
+<View style={{ flexDirection: "column" }}>   {/* VStack */}
+<View style={{ flexDirection: "row" }}>      {/* HStack */}
+```
+
+</Callout>
+
+A stack can hold at most a handful of children (10, via tuple builders); for a long or
+dynamic list of children, use `ForEach`, and for many rows use a `List` or `ScrollView`
+so views render lazily.
+
+## Alignment & spacing
+
+Each stack takes an `alignment` and a `spacing`. `spacing` is your `gap`. `alignment`
+controls how children line up on the **cross axis**:
+
+```swift
+VStack(alignment: .leading, spacing: 12) {
+    Text("Title").font(.headline)
+    Text("Subtitle").foregroundStyle(.secondary)
+}
+```
+
+The available values depend on the stack's axis:
+
+| Stack    | `alignment` type      | Common values                          |
+| -------- | --------------------- | -------------------------------------- |
+| `VStack` | `HorizontalAlignment` | `.leading` `.center` `.trailing`       |
+| `HStack` | `VerticalAlignment`   | `.top` `.center` `.bottom` `.firstTextBaseline` |
+| `ZStack` | `Alignment` (both)    | `.topLeading` `.center` `.bottomTrailing` … |
+
+<Callout type="warn" title="The axis is inverted from your instinct">
+
+In a `VStack`, `alignment` controls **horizontal** position — it is the cross axis, like
+`alignItems`. In an `HStack`, `alignment` is **vertical**. `ZStack` aligns on both axes at
+once. There is no `justifyContent` knob on the stack itself: you distribute along the main
+axis with `Spacer` (next section), not with the `alignment` parameter.
+
+</Callout>
+
+Pass `nil` for `spacing` to get the platform default; pass `0` to remove it entirely.
+`HStack` also offers baseline alignments (`.firstTextBaseline`, `.lastTextBaseline`) so
+text of different sizes sits on a shared baseline — handy for a large number next to a
+small label.
+
+## Spacer — your justifyContent
+
+SwiftUI has no `justify-content`. Instead you insert a `Spacer()`: an invisible view that
+greedily expands along the stack's axis and shoves its neighbors aside.
+
+```swift
+HStack {
+    Text("Buy milk")
+    Spacer()                          // pushes the icon to the far edge
+    Image(systemName: "checkmark")
+}
+```
+
+Two spacers center the content between them; one spacer gives `space-between`; spacers
+between every child give `space-around`:
+
+```swift
+HStack {
+    Spacer()
+    Text("Centered")
+    Spacer()
+}
+
+HStack {
+    Text("A"); Spacer(); Text("B"); Spacer(); Text("C")
+}
+```
+
+A `Spacer` can take a `minLength:` to guarantee a floor, and works in a `VStack` to push
+content to the top or bottom of the screen.
+
+<Callout type="rn">
+
+`Spacer()` is `flex: 1` applied to an empty view. The translation table:
+
+| Flexbox                          | SwiftUI                              |
+| -------------------------------- | ------------------------------------ |
+| `justifyContent: "space-between"`| one `Spacer()` between two children  |
+| `justifyContent: "center"`       | `Spacer()` … content … `Spacer()`    |
+| `justifyContent: "flex-end"`     | leading `Spacer()`                   |
+
+Remember: a bare stack hugs its content, so without a `Spacer` or `.frame` it won't fill
+the screen the way a default flex container does.
+
+</Callout>
+
+## Frame — fixed vs flexible sizing
+
+`.frame` is how you assign explicit size. There are two distinct forms, and mixing them up
+is the most common layout bug.
+
+**Fixed size** — pin the view to exact points:
+
+```swift
+Text("Hi").frame(width: 200, height: 50)
+Color.blue.frame(width: 44, height: 44)   // a fixed 44pt square
+```
+
+**Flexible size** — request a range; `.infinity` means "take all you're offered":
+
+```swift
+Text("Wide")
+    .frame(maxWidth: .infinity)                       // fill horizontally
+Color.gray
+    .frame(maxWidth: .infinity, maxHeight: .infinity) // fill the whole space
+```
+
+When a flexible frame is larger than its content, position the content inside it with
+`alignment`:
+
+```swift
+Text("Left-aligned")
+    .frame(maxWidth: .infinity, alignment: .leading)
+```
+
+That last pattern is the backbone of full-width buttons and rows — the view stretches edge
+to edge, and the text stays where you want it.
+
+<Callout type="rn">
+
+`.frame(maxWidth: .infinity)` is your `width: "100%"` / `flex: 1` for stretching to the
+parent. There are **no percentage widths** in SwiftUI — you express "fill" with
+`.infinity` and "half" by measuring with a `GeometryReader` (covered below) or by letting
+the layout system divide space. Fixed `width:`/`height:` are React Native's numeric
+`{ width: 200, height: 50 }`.
+
+</Callout>
+
+<Callout type="note">
+
+`.frame` doesn't crop. It proposes a size to the wrapped view, but the view can still
+overflow or report a different size. Order matters: `.frame(...).background(...)` colors
+the frame; `.background(...).frame(...)` colors only the content. Chain modifiers
+deliberately — see [Views & Modifiers](/views).
+
+</Callout>
+
+## Padding
+
+`.padding` adds space **inside** the view's own frame, around its content. It comes in
+three shapes — all sides, specific edges, and a custom amount:
+
+```swift
+VStack { /* ... */ }
+    .padding()                  // system default inset, all sides
+    .padding(16)                // 16pt on all sides
+    .padding(.horizontal, 16)   // leading + trailing only
+    .padding(.top, 8)           // a single edge
+    .padding([.leading, .bottom], 12)   // a custom edge set
+```
+
+A frequent pattern is padding the content, then drawing a background and rounding it:
+
+```swift
+Text("Tag")
+    .padding(.horizontal, 12)
+    .padding(.vertical, 6)
+    .background(.blue.opacity(0.15), in: .capsule)
+```
+
+<Callout type="rn">
+
+`.padding` is CSS/RN `padding` (inside the element). SwiftUI has no `margin`; you create
+outer space with the parent stack's `spacing`, a `Spacer`, or by padding the parent. Edge
+names use writing-direction terms — `.leading`/`.trailing` instead of `left`/`right` — so
+layouts mirror correctly for right-to-left languages automatically.
+
+</Callout>
+
+## Alignment guides
+
+Stack `alignment` lines up children to a shared edge or center. When you need finer
+control — for example, aligning views **across two separate stacks** — reach for a custom
+`.alignmentGuide`. You can also override where a single view's alignment guide sits.
+
+```swift
+HStack(alignment: .firstTextBaseline) {
+    Text("12").font(.largeTitle)
+    Text("items").font(.caption)   // baseline matches the big number
+}
+```
+
+For cross-stack alignment, define a custom guide and have each relevant view report a
+position into it:
+
+```swift
+extension VerticalAlignment {
+    private struct CardTop: AlignmentID {
+        static func defaultValue(in d: ViewDimensions) -> CGFloat { d[.top] }
+    }
+    static let cardTop = VerticalAlignment(CardTop.self)
+}
+
+HStack(alignment: .cardTop) {
+    VStack { Image(systemName: "star"); Text("Rated").alignmentGuide(.cardTop) { $0[.firstTextBaseline] } }
+    VStack { Image(systemName: "flame"); Text("Hot").alignmentGuide(.cardTop) { $0[.firstTextBaseline] } }
+}
+```
+
+<Callout type="tip">
+
+You rarely need custom `AlignmentID`s. Reach for them only when built-in alignments can't
+express the relationship — typically aligning content that lives in sibling stacks. For
+everything else, the stack's `alignment` parameter is enough.
+
+</Callout>
+
+## Divider
+
+`Divider` draws a thin separator line, oriented automatically by its container — a
+horizontal rule inside a `VStack`, a vertical rule inside an `HStack`:
+
+```swift
+VStack {
+    Text("Section one")
+    Divider()
+    Text("Section two")
+}
+
+HStack {
+    Text("Left")
+    Divider()
+    Text("Right")
+}
+```
+
+<Callout type="rn">
+
+`Divider` is a one-line replacement for the `<View style={{ height: 1, backgroundColor }} />`
+separators you hand-roll in React Native. It picks its own orientation and uses the system
+separator color, so it adapts to light/dark mode for free.
+
+</Callout>
+
+## Grids
+
+SwiftUI ships two grid families. Pick by whether you know your structure up front or want
+it to flow.
+
+### Grid / GridRow (iOS 16+)
+
+`Grid` is for a **known, table-like** structure where columns should align across rows. You
+declare rows explicitly with `GridRow`; cells line up into columns automatically:
+
+```swift
+Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+    GridRow {
+        Text("Name"); Text("Score")
+    }
+    GridRow {
+        Text("Ada"); Text("99")
+    }
+    GridRow {
+        Text("Grace"); Text("97")
+    }
+}
+```
+
+`Grid` measures all cells to align columns, so it isn't lazy — keep it for finite content.
+
+### LazyVGrid / LazyHGrid
+
+For long, scrolling, **flowing** content, use a lazy grid inside a `ScrollView`. You
+describe the cross-axis tracks with an array of `GridItem`, and content fills them in
+order:
+
+```swift
+let columns = [
+    GridItem(.adaptive(minimum: 100), spacing: 12)
+]
+
+ScrollView {
+    LazyVGrid(columns: columns, spacing: 12) {
+        ForEach(photos) { photo in
+            PhotoCell(photo)
+        }
+    }
+}
+```
+
+`GridItem` has three sizing strategies:
+
+| `GridItem.Size`              | Behavior                                              | CSS grid analog       |
+| ---------------------------- | ----------------------------------------------------- | --------------------- |
+| `.fixed(120)`                | exactly 120pt per track                                | `120px`               |
+| `.flexible(min: 50, max: ∞)` | shares leftover space equally across declared tracks   | `1fr`                 |
+| `.adaptive(minimum: 100)`    | fits as many tracks as space allows, ≥100pt each       | `repeat(auto-fill, …)`|
+
+```swift
+// Exactly three equal columns:
+let three = Array(repeating: GridItem(.flexible()), count: 3)
+
+// As many ~100pt columns as fit (responsive):
+let responsive = [GridItem(.adaptive(minimum: 100))]
+```
+
+<Callout type="rn">
+
+`LazyVGrid` with `.adaptive(minimum:)` is the closest thing to CSS grid
+`repeat(auto-fill, minmax(100px, 1fr))` — it auto-fits columns to the viewport. The "lazy"
+prefix means off-screen cells aren't built until you scroll near them, like RN's
+`FlatList`/`numColumns`. Use a plain `Grid` only for small, fixed tables.
+
+</Callout>
+
+## GeometryReader & safe area
+
+### GeometryReader
+
+`GeometryReader` hands you the size and coordinate space of the area it occupies, so you
+can size children proportionally — the nearest thing to a percentage width:
+
+```swift
+GeometryReader { geo in
+    Rectangle()
+        .fill(.blue)
+        .frame(width: geo.size.width * 0.5)   // "50%" of the parent
+}
+```
+
+<Callout type="warn" title="Use it sparingly">
+
+`GeometryReader` **greedily fills its parent** and pins its content to the top-leading
+corner, so dropping one in often breaks the surrounding layout. Don't reach for it just to
+read a size you could express with `.frame(maxWidth: .infinity)`. Prefer normal layout;
+use `GeometryReader` only when you genuinely need a measurement to compute geometry. For
+reading the size of a *specific* view without taking over layout, prefer
+`.onGeometryChange` / a size preference instead.
+
+</Callout>
+
+<Callout type="rn">
+
+`GeometryReader` is `onLayout` / `Dimensions`, but as a wrapping container rather than a
+callback. Because it changes layout behavior, treat it like a measuring tool you wrap
+tightly around the thing that needs the number — not a default container.
+
+</Callout>
+
+### Safe area
+
+By default SwiftUI keeps content clear of the notch, home indicator, and keyboard. To draw
+underneath those — typically a full-bleed background — use `.ignoresSafeArea`:
+
+```swift
+ZStack {
+    LinearGradient(colors: [.blue, .purple], startPoint: .top, endPoint: .bottom)
+        .ignoresSafeArea()              // background extends to all edges
+    VStack { /* content stays inside the safe area */ }
+}
+
+Color.black.ignoresSafeArea(edges: .bottom)   // only the bottom edge
+```
+
+To pin a view to a safe-area edge **and** inset the scrollable content beneath it (a
+sticky bottom bar over a list, say), use `.safeAreaInset`:
+
+```swift
+List(items) { row in Text(row.title) }
+    .safeAreaInset(edge: .bottom) {
+        Button("Add Item") { /* ... */ }
+            .frame(maxWidth: .infinity)
+            .padding()
+            .background(.bar)
+    }
+```
+
+<Callout type="rn">
+
+`ignoresSafeArea` is the inverse of `SafeAreaView` — SwiftUI is safe-area-aware by default,
+and you opt *out* per edge. `.safeAreaInset` is the clean way to float a toolbar or action
+button above a list without it overlapping the last row, which you'd otherwise fake with
+absolute positioning and manual padding in RN.
+
+</Callout>
+
+## Layout priority, ViewThatFits & custom layouts
+
+### layoutPriority
+
+When space is tight, the stack decides who shrinks. `.layoutPriority` (default `0`) lets a
+view claim space first — the higher number wins:
+
+```swift
+HStack {
+    Text("This long title should not get truncated")
+        .layoutPriority(1)
+    Text("subtitle")          // yields space first
+}
+```
+
+### ViewThatFits (iOS 16+)
+
+`ViewThatFits` picks the **first child that fits** the available space, falling back in
+order — a declarative way to swap an `HStack` for a `VStack` on narrow screens:
+
+```swift
+ViewThatFits {
+    HStack { Label("Profile", systemImage: "person"); Spacer(); Text("Edit") }
+    VStack { Label("Profile", systemImage: "person"); Text("Edit") }
+}
+```
+
+<Callout type="rn">
+
+`ViewThatFits` is a responsive breakpoint without media queries: you list layouts from
+roomiest to most compact, and SwiftUI chooses the first that fits. In RN you'd branch on
+`useWindowDimensions()` and conditionally render — this folds that into the view tree.
+
+</Callout>
+
+### The Layout protocol
+
+For anything the built-in containers can't express — a flow layout, a radial arrangement,
+a masonry grid — conform a type to the `Layout` protocol. You implement
+`sizeThatFits(...)` to report your size and `placeSubviews(...)` to position each child,
+reading per-child hints like `layoutPriority` along the way:
+
+```swift
+struct FlowLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        // measure subviews and return total size
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        // call subview.place(at:proposal:) for each
+    }
+}
+```
+
+<Callout type="tip">
+
+Custom `Layout` types are rarely necessary — `Grid`, the lazy grids, and stacks cover the
+vast majority of designs. Reach for the protocol only when you need a genuinely novel
+arrangement (wrapping tag clouds are the classic example). It's the SwiftUI equivalent of
+writing a custom `onLayout`-driven layout engine by hand.
+
+</Callout>

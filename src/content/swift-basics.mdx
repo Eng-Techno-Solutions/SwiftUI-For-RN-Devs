@@ -1,0 +1,313 @@
+---
+title: Swift Basics
+description: Variables, constants, types, and the everyday syntax you'll read on every line of Swift.
+eyebrow: Swift Language
+---
+
+Swift is a statically typed, compiled language with strong type inference — much like
+TypeScript, but stricter. If you can read TS, you can read most Swift on day one.
+This page covers the syntax you'll see constantly.
+
+## Variables & constants
+
+Swift has two declaration keywords, and the meaning is shifted from JavaScript:
+
+```swift
+let name = "Ada"      // immutable — like JS `const`
+var count = 0         // mutable   — like JS `let`
+count += 1
+```
+
+Swift strongly prefers `let`. Reach for `var` only when a value genuinely changes —
+the compiler will even warn you if a `var` is never mutated. Both are block-scoped;
+there is no hoisting.
+
+<Callout type="rn">
+`let` is your `const`; Swift's `var` is your JS `let`. There's no `var`-vs-`let`
+hoisting weirdness — Swift is block-scoped and far more predictable.
+</Callout>
+
+## Types & inference
+
+Annotations use `name: Type`, identical to TypeScript. Most of the time inference
+handles it, so you only annotate when there's no value to infer from or when you
+want a specific type:
+
+```swift
+let title = "Buy milk"      // inferred String
+let qty: Int = 3            // explicit
+let price = 9.99            // inferred Double
+let isDone: Bool = false
+var note: String            // declared now, assigned later
+note = "later"
+```
+
+The core scalar types: `String`, `Int`, `Double`, `Float`, `Bool`, and `Character`.
+`Int` is 64-bit on modern devices, and `Double` (not `Float`) is the default for
+decimals. Numeric literals can use underscores for readability and support binary,
+octal, and hex forms:
+
+```swift
+let million = 1_000_000
+let hex = 0xFF             // 255
+let binary = 0b1010        // 10
+```
+
+<Callout type="warn" title="No implicit coercion">
+Swift has **no implicit numeric coercion**. You cannot add an `Int` to a `Double`
+directly — convert first: `Double(myInt) + 1.5`. This catches a whole class of JS
+bugs at compile time. The same goes for conditions: `if` requires a real `Bool`,
+there is no truthy/falsy.
+</Callout>
+
+## Strings & interpolation
+
+Strings are value types (copied, not shared) and are Unicode-correct by default:
+
+```swift
+let user = "Ada"
+let age = 36
+let greeting = "Hi \(user), age \(age)"   // string interpolation
+
+let multiline = """
+Line one
+Line two
+"""
+
+let shout = greeting.uppercased()         // "HI ADA, AGE 36"
+let length = user.count                   // 3
+let empty = "".isEmpty                    // true
+let combined = "a" + "b"                  // concatenation
+```
+
+<Callout type="rn">
+`\(value)` is Swift's `${value}`. Triple-quoted strings are template literals for
+multi-line text. One gotcha: `String.count` walks grapheme clusters, so it is *not*
+O(1) like JS `.length` — but it's correct for emoji and combined characters.
+</Callout>
+
+## Tuples
+
+Tuples group a fixed number of values without declaring a type. Handy for returning
+two things from a function:
+
+```swift
+let point = (x: 4, y: 9)
+print(point.x)            // 9 by name
+print(point.0)            // 4 by position
+
+let (a, b) = (1, 2)       // destructuring
+```
+
+<Callout type="rn">
+Tuples are like a quick array/object literal you destructure: `const [a, b] = [1, 2]`.
+For anything that outlives a single function, prefer a `struct` (see
+[Structs, Classes & Enums](/structs-classes-enums)).
+</Callout>
+
+## Operators
+
+Arithmetic, comparison, and logical operators match JS (`+ - * / %`, `== != < >`,
+`&& || !`). A few differences worth knowing:
+
+- `===` is **identity** (same class instance), not strict-equals. Use `==` for value
+  equality.
+- `??` is **nil-coalescing**, just like modern JS: `name ?? "Guest"`.
+- Ranges: `1...5` is closed (1–5), `0..<5` is half-open (0–4).
+- Ternary is the same: `count > 0 ? "some" : "none"`.
+
+```swift
+let total = 7 % 3                 // 1
+let same = (objA === objB)        // identity check
+let shown = nickname ?? "Guest"   // fallback when nil
+```
+
+## Control flow
+
+`if` / `else` need no parentheses but always need braces:
+
+```swift
+if count > 0 {
+    print("positive")
+} else {
+    print("zero or less")
+}
+```
+
+### switch is exhaustive
+
+`switch` must handle every case (or add `default`), supports multiple values,
+ranges, value binding, and `where` clauses — it's far more powerful than C/JS:
+
+```swift
+let score = 84
+switch score {
+case 90...100:
+    print("A")
+case 80..<90:
+    print("B")
+case let n where n < 0:
+    print("invalid: \(n)")     // value binding + where
+default:
+    print("C or below")
+}
+```
+
+<Callout type="note" title="No fall-through">
+Swift `switch` has **no implicit fall-through** — there's no need for `break`, and
+cases don't bleed into each other. If you actually want C-style fall-through, the
+`fallthrough` keyword opts in explicitly.
+</Callout>
+
+### guard for early exit
+
+`guard` reads as "bail out if this isn't true." Its `else` block must leave the
+current scope (`return`, `break`, `continue`, or `throw`), which keeps the happy path
+un-indented:
+
+```swift
+func greet(_ name: String?) {
+    guard let name else {
+        print("no name")
+        return
+    }
+    print("Hi \(name)")        // `name` is non-optional here
+}
+```
+
+<Callout type="rn">
+`guard` is the early-return pattern you already write in JS (`if (!name) return`),
+but it also unwraps optionals into the rest of the function — see [Optionals](/optionals).
+</Callout>
+
+## Loops & iteration
+
+`for-in` is the workhorse loop. Unlike JS there is no C-style `for (let i = 0; ...)`
+— you iterate a **range** or a **sequence** directly, which is both safer and reads
+better:
+
+```swift
+for i in 1...5 { print(i) }            // 1,2,3,4,5  — closed range
+for i in 0..<5 { print(i) }            // 0,1,2,3,4  — half-open range
+
+let names = ["Ada", "Linus", "Grace"]
+for name in names { print(name) }      // iterate an array's elements
+
+let scores = ["math": 90, "art": 72]
+for (subject, score) in scores {       // dictionaries yield (key, value) tuples
+    print("\(subject): \(score)")
+}
+```
+
+<Callout type="rn">
+
+JavaScript has three loop forms for this (`for`, `for…of`, `for…in`); Swift folds
+them into one `for-in` over a sequence:
+
+```jsx
+for (const name of names) console.log(name)
+names.forEach((name) => console.log(name))
+```
+
+Swift's `for name in names` is `for…of`. To get the index too, you don't manage a
+counter — you use `.enumerated()` (below).
+
+</Callout>
+
+### Index, stride & custom steps
+
+There's no manual counter. To get positions, wrap the sequence in `.enumerated()`;
+to step by something other than 1, use `stride`:
+
+```swift
+for (index, name) in names.enumerated() {
+    print("\(index): \(name)")         // 0: Ada, 1: Linus, …
+}
+
+for i in stride(from: 0, to: 10, by: 2) { print(i) }   // 0,2,4,6,8  (to: exclusive)
+for i in stride(from: 10, through: 0, by: -2) { print(i) }  // 10,8,…,0 (through: inclusive)
+```
+
+<Callout type="warn" title="enumerated() gives offsets, not indices">
+`.enumerated()` always counts from `0`. For an `Array` that equals the index, but for
+an `ArraySlice` or other collection it may not — if you need real indices, iterate
+`array.indices` or `zip(array.indices, array)` instead.
+</Callout>
+
+### Filtering & pairing inside the loop
+
+A `where` clause skips iterations that don't match — a built-in `continue`. `zip`
+walks two sequences in lockstep, stopping at the shorter one:
+
+```swift
+for n in 1...20 where n % 3 == 0 {      // only multiples of 3
+    print(n)                            // 3,6,9,12,15,18
+}
+
+let ranks = [1, 2, 3]
+let racers = ["Ada", "Grace", "Linus"]
+for (rank, racer) in zip(ranks, racers) {
+    print("\(rank). \(racer)")
+}
+```
+
+### break, continue & labeled loops
+
+`break` and `continue` work as in JS. For nested loops, Swift lets you **label** a
+loop and break/continue a specific outer one — no boolean flags required:
+
+```swift
+search: for row in grid {
+    for cell in row {
+        if cell == target {
+            print("found")
+            break search          // breaks the OUTER loop, not just the inner
+        }
+    }
+}
+```
+
+### while & repeat-while
+
+Use `while` when you don't know the iteration count up front. `repeat-while` is
+Swift's `do…while` — the body always runs at least once:
+
+```swift
+var n = 3
+while n > 0 { n -= 1 }                  // checks condition first
+
+repeat {
+    n += 1
+} while n < 3                           // runs once, then checks
+```
+
+### forEach vs for-in
+
+Collections also have a `.forEach { }` method (like JS's `Array.forEach`). It reads
+nicely in a call chain, but it has two limits: you **cannot** `break`/`continue` out
+of it, and `return` only exits the closure for one element — not the enclosing
+function. Prefer `for-in` when you need real control flow:
+
+```swift
+names.forEach { print($0) }             // fine for a simple side effect
+// break / continue are NOT available here — use for-in if you need them
+```
+
+<Callout type="tip">
+Most "loops" in idiomatic Swift aren't loops at all — they're transforms like
+`map`, `filter`, and `reduce` on the collection. Reach for those when you're building
+a new value; reach for `for-in` when you're performing side effects or need
+`break`/`continue`. See [Collections](/collections) for the functional toolkit.
+</Callout>
+
+## Printing & comments
+
+```swift
+print("Hello")              // console.log
+debugPrint(someValue)       // more detailed, quoted output
+print("a", "b", separator: "-", terminator: "!\n")   // a-b!
+
+// single line comment
+/* block comment — these /* can nest */ in Swift */
+/// Documentation comment (shows in Xcode Quick Help)
+```

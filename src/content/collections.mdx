@@ -1,0 +1,454 @@
+---
+title: "Collections"
+description: "Swift's typed containers — Array, Dictionary, and Set — their APIs, value semantics, and how they map to JS arrays, objects, Map, and Set."
+eyebrow: "Swift Language"
+---
+
+Swift ships three core collections: `Array`, `Dictionary`, and `Set`. They're typed,
+generic, and — unlike their JS counterparts — **value types**, so they're copied on
+assignment rather than shared. If you know JS arrays, objects, `Map`, and `Set`, the
+mental model transfers; the names and semantics are what you have to relearn.
+
+## Array
+
+An array is an ordered collection of same-typed elements. The literal is bracketed,
+exactly like JS:
+
+```swift
+let primes = [2, 3, 5, 7]            // inferred [Int]
+let names: [String] = ["Ada", "Linus"]
+let scores = Array<String>()         // explicit generic form, empty
+let zeros = Array(repeating: 0, count: 3)  // [0, 0, 0]
+```
+
+`[String]` and `Array<String>` are the same type — the bracket form is sugar. The
+element type is fixed; you can't mix `Int` and `String` in one array (use a tuple,
+struct, or enum for heterogeneous data).
+
+<Callout type="rn">
+
+`[String]` is TypeScript's `string[]` — a typed array. The big difference: there's no
+loosely-typed `any[]`. Every element must match the declared type, and the compiler
+enforces it at every call site.
+
+</Callout>
+
+### Mutation requires `var`
+
+A `let` array is fully immutable — you can't even append to it. Only `var` arrays
+mutate. This is stricter than JS, where a `const` array can still be `push`ed to.
+
+```swift
+var tasks = ["Buy milk", "Walk dog"]
+tasks.append("Cook")                 // add to end
+tasks.insert("Wake up", at: 0)       // insert at index
+tasks += ["Sleep", "Repeat"]         // concatenate another array
+tasks.remove(at: 1)                  // remove by index, returns the element
+tasks.removeLast()                   // remove & return last
+tasks.removeAll()                    // empty it
+
+let frozen = ["a", "b"]
+// frozen.append("c")                // compile error: frozen is a `let`
+```
+
+<Callout type="warn" title="const ≠ let here">
+
+In JS, `const arr = []; arr.push(1)` is legal — `const` only freezes the binding, not
+the contents. In Swift, `let` freezes the **whole value**. Reach for `var` whenever the
+collection's contents change.
+
+</Callout>
+
+### Inspecting an array
+
+```swift
+tasks.count                          // element count (not `.length`)
+tasks.isEmpty                        // true/false — prefer over count == 0
+tasks.contains("Cook")               // Bool
+tasks.first                          // Optional — nil if empty
+tasks.last                           // Optional — nil if empty
+tasks.firstIndex(of: "Cook")         // Optional<Int>
+```
+
+<Callout type="rn">
+
+The method names drift from JS: `append` not `push`, `count` not `length`, `isEmpty`
+instead of `.length === 0`. And `first`/`last` return **optionals** (the array might be
+empty), whereas JS `arr[0]` just gives `undefined`.
+
+</Callout>
+
+### Subscripting and the out-of-bounds crash
+
+Index access with `[i]` is non-optional and **traps (crashes) on an invalid index** —
+there's no `undefined` escape hatch:
+
+```swift
+let row = ["a", "b", "c"]
+row[0]                               // "a"
+row[5]                               // 💥 runtime crash: Index out of range
+```
+
+Because the subscript can't return `nil`, you guard the index yourself. The idiomatic
+fix is a safe-subscript extension:
+
+```swift
+extension Collection {
+    subscript(safe index: Index) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}
+
+row[safe: 5]                         // nil, no crash
+row[safe: 0]                         // Optional("a")
+```
+
+<Callout type="warn" title="No silent undefined">
+
+This is the single biggest array gotcha for JS developers. `arr[999]` in JS is
+`undefined`; in Swift it's a hard crash. Either prove the index is valid (`indices`,
+`count`) or go through `first`/`last`/`safe:`.
+
+</Callout>
+
+### Slicing and ranges
+
+You slice with a range. The result is an `ArraySlice`, not an `Array` — convert with
+`Array(...)` if you need to store or return it:
+
+```swift
+let letters = ["a", "b", "c", "d", "e"]
+letters[1..<3]                       // ["b", "c"]   half-open
+letters[1...3]                       // ["b", "c", "d"]  closed
+letters[2...]                        // ["c", "d", "e"]  from index to end
+letters[..<2]                        // ["a", "b"]   from start
+
+let slice = letters[1..<3]
+let copy = Array(slice)              // back to a real [String]
+letters.prefix(2)                    // ["a", "b"]
+letters.suffix(2)                    // ["d", "e"]
+letters.dropFirst()                  // ["b", "c", "d", "e"]
+```
+
+<Callout type="rn">
+
+`letters[1..<3]` is `arr.slice(1, 3)`. Watch out: an `ArraySlice` keeps the **same
+indices** as its parent (a slice starting at index 1 is indexed from 1, not 0), so
+wrap it in `Array(...)` to re-base to zero before you index into it.
+
+</Callout>
+
+## Dictionary
+
+A dictionary maps keys to values. The literal uses `key: value` pairs in brackets, and
+the type is written `[Key: Value]`:
+
+```swift
+var ages: [String: Int] = ["Ada": 36, "Linus": 54]
+let empty: [String: Int] = [:]       // empty dictionary literal
+let alt = Dictionary<String, Int>()  // explicit generic form
+
+ages.count                           // 2
+ages.isEmpty                         // false
+```
+
+Keys must be `Hashable` (all the standard scalar types are). Order is **not**
+guaranteed — like a JS `Map`, but unlike a JS object literal you should never rely on
+insertion order.
+
+### Subscript returns an Optional
+
+Reading a key gives you an `Optional` — the key might not be there:
+
+```swift
+ages["Ada"]                          // Optional(36)
+ages["Grace"]                        // nil — key absent
+
+if let adaAge = ages["Ada"] {        // unwrap before use
+    print("Ada is \(adaAge)")
+}
+
+ages["Grace"] = 85                   // insert
+ages["Ada"] = 37                     // update (same syntax)
+ages["Ada"] = nil                    // assigning nil REMOVES the key
+```
+
+<Callout type="rn">
+
+`[String: Int]` is closest to a TS `Record<string, number>` or a JS `Map<string,
+number>`. The catch: `ages["Ada"]` returns `Int?`, not `Int`, because the key may be
+missing — Swift forces you to handle the absent case instead of silently handing you
+`undefined`.
+
+</Callout>
+
+### Explicit mutators and the default subscript
+
+The subscript is convenient, but the explicit methods tell you whether you replaced an
+existing value, and `removeValue` hands back what was removed:
+
+```swift
+ages.updateValue(40, forKey: "Ada")  // returns Optional(37) — the old value
+ages.removeValue(forKey: "Linus")    // returns Optional(54), removes the key
+
+// Default subscript: read with a fallback, never optional
+let bobAge = ages["Bob", default: 0] // 0 if "Bob" is missing — type is Int, not Int?
+
+// Perfect for counting — the value mutates in place
+var counts: [String: Int] = [:]
+for word in ["a", "b", "a", "a"] {
+    counts[word, default: 0] += 1
+}
+// counts == ["a": 3, "b": 1]
+```
+
+<Callout type="tip">
+
+`dict[key, default: x] += 1` is the canonical word-count / tally idiom. It avoids the
+JS `obj[key] = (obj[key] || 0) + 1` dance and stays type-safe — the result is a plain
+`Int`, never an optional.
+
+</Callout>
+
+### Iterating keys and values
+
+Iterating yields `(key, value)` tuples; `.keys` and `.values` give you lazy
+collections you can loop or convert to arrays:
+
+```swift
+for (name, age) in ages {
+    print("\(name): \(age)")
+}
+
+for name in ages.keys { print(name) }
+for age in ages.values { print(age) }
+
+let allNames = Array(ages.keys)      // [String]
+let sortedNames = ages.keys.sorted() // deterministic order
+```
+
+<Callout type="rn">
+
+`for (k, v) in dict` is JS `for (const [k, v] of map)`. `dict.keys` / `dict.values`
+mirror `map.keys()` / `map.values()`. Since iteration order is undefined, call
+`.sorted()` when you need a stable order for display.
+
+</Callout>
+
+## Set
+
+A set is an unordered collection of **unique**, `Hashable` elements. Inserting a
+duplicate is a silent no-op. It needs an explicit type or `Set(...)`, because a bare
+`[...]` literal defaults to an array:
+
+```swift
+var tags: Set<String> = ["swift", "ios"]
+let fromArray = Set([1, 2, 2, 3, 3, 3])   // {1, 2, 3} — dedupes
+
+tags.insert("swiftui")               // adds
+tags.insert("swift")                 // no-op — already present
+tags.contains("ios")                 // true — O(1) lookup
+tags.remove("ios")                   // returns Optional, nil if absent
+tags.count                           // current size
+```
+
+### Set algebra
+
+Sets give you fast mathematical operations that would be loops over arrays:
+
+```swift
+let a: Set = [1, 2, 3]
+let b: Set = [2, 3, 4]
+
+a.union(b)                           // {1, 2, 3, 4}
+a.intersection(b)                    // {2, 3}
+a.subtracting(b)                     // {1}        — in a, not in b
+a.symmetricDifference(b)             // {1, 4}     — in either, not both
+a.isSubset(of: [1, 2, 3, 4])         // true
+a.isDisjoint(with: [9, 10])          // true       — no overlap
+```
+
+<Callout type="rn">
+
+This is JS's `Set` plus the set-algebra methods JS only got recently (`union`,
+`intersection`, `difference`). For dedup, `Set([1,2,2,3])` is `new Set([1,2,2,3])`.
+Membership tests are O(1) here too — much faster than `array.includes()`.
+
+</Callout>
+
+<Callout type="note" title="Array vs Set — which one?">
+
+Use an **Array** when order matters or duplicates are meaningful (a list of tasks).
+Use a **Set** when you need uniqueness or fast membership tests (selected IDs, visited
+nodes, tags). A set has no indices and no defined order — if you need either, it's an
+array.
+
+</Callout>
+
+## Iterating
+
+`for-in` is the workhorse and walks any collection directly — no index juggling:
+
+```swift
+let items = ["a", "b", "c"]
+
+for item in items { print(item) }               // values
+
+for (index, item) in items.enumerated() {        // index + value
+    print("\(index): \(item)")
+}
+
+for i in items.indices { print(items[i]) }       // 0..<3 — when you truly need indices
+```
+
+`zip` walks two sequences in lockstep, stopping at the shorter one:
+
+```swift
+let names = ["Ada", "Linus", "Grace"]
+let years = [1815, 1969]
+
+for (name, year) in zip(names, years) {
+    print("\(name): \(year)")        // stops after 2 pairs — Grace is dropped
+}
+
+let paired = Dictionary(uniqueKeysWithValues: zip(names, years))
+// ["Ada": 1815, "Linus": 1969]
+```
+
+<Callout type="rn">
+
+`enumerated()` is your `.entries()` or `arr.forEach((item, i) => ...)` — it pairs each
+element with its index. `zip(a, b)` is JS's `a.map((x, i) => [x, b[i]])`, except it
+safely stops at the shorter sequence instead of producing `undefined`.
+
+</Callout>
+
+## Functional methods
+
+Every collection conforms to `Sequence`, so the higher-order methods you know from JS
+are all here — and they read almost identically. Trailing-closure syntax with the `$0`
+shorthand keeps them terse:
+
+```swift
+let nums = [1, 2, 3, 4, 5, 6]
+
+nums.map { $0 * 2 }                  // [2, 4, 6, 8, 10, 12]
+nums.filter { $0.isMultiple(of: 2) } // [2, 4, 6]
+nums.reduce(0, +)                    // 21  (sum) — operator as closure
+nums.reduce(0) { $0 + $1 }           // 21  (explicit form)
+nums.forEach { print($0) }           // side effects, no return value
+nums.contains { $0 > 5 }             // true  — contains(where:)
+nums.first { $0 > 3 }                // Optional(4) — first(where:)
+nums.allSatisfy { $0 > 0 }           // true
+```
+
+### map vs compactMap vs flatMap
+
+These three trip people up. `map` is 1-to-1; `compactMap` drops `nil`s and unwraps;
+`flatMap` flattens one level of nesting:
+
+```swift
+let strings = ["1", "2", "nope", "4"]
+
+strings.map { Int($0) }              // [Optional(1), Optional(2), nil, Optional(4)]
+strings.compactMap { Int($0) }       // [1, 2, 4] — drops the nils, unwraps the rest
+
+let nested = [[1, 2], [3, 4], [5]]
+nested.flatMap { $0 }                // [1, 2, 3, 4, 5] — one level flatter
+```
+
+<Callout type="rn">
+
+`map`, `filter`, `forEach`, and `reduce` are exactly their JS namesakes. `compactMap`
+is `arr.map(...).filter(Boolean)` but type-safe — it removes `nil` *and* changes the
+element type from `Int?` to `Int`. `flatMap` is JS's `Array.prototype.flatMap` / `flat(1)`.
+
+</Callout>
+
+### Sorting
+
+`sorted()` returns a **new** sorted array (the original is untouched); `sort()` mutates
+in place and needs a `var`:
+
+```swift
+let people = ["Linus", "Ada", "Grace"]
+
+people.sorted()                      // ["Ada", "Grace", "Linus"] — ascending
+people.sorted(by: >)                 // descending
+people.sorted { $0.count < $1.count }// custom: by length
+
+var mutable = [3, 1, 2]
+mutable.sort()                       // mutable is now [1, 2, 3]
+```
+
+<Callout type="warn">
+
+JS `arr.sort()` mutates **and** returns the same array, and sorts lexicographically by
+default (so `[10, 2].sort()` gives `[10, 2]`). Swift splits the two: `sorted()` is the
+pure, copying version; `sort()` is the in-place one. And Swift sorts numbers
+numerically — no string-coercion surprise.
+
+</Callout>
+
+Here's how the common operations line up:
+
+| Swift | JavaScript | Returns |
+| --- | --- | --- |
+| `map { }` | `.map(...)` | new array |
+| `filter { }` | `.filter(...)` | new array |
+| `reduce(_:_:)` | `.reduce(...)` | accumulated value |
+| `compactMap { }` | `.map().filter(Boolean)` | new array, nils removed |
+| `flatMap { }` | `.flatMap(...)` | new flattened array |
+| `forEach { }` | `.forEach(...)` | nothing (`Void`) |
+| `contains(where:)` | `.some(...)` | `Bool` |
+| `allSatisfy { }` | `.every(...)` | `Bool` |
+| `first(where:)` | `.find(...)` | optional element |
+| `sorted()` / `sort()` | `.toSorted()` / `.sort()` | new array / in place |
+
+## Value semantics
+
+This is the deepest difference from JS. Swift collections are **value types** — passing
+or assigning one **copies** it. Mutating the copy never touches the original:
+
+```swift
+var original = [1, 2, 3]
+var copy = original                  // a full (logical) copy
+copy.append(4)
+
+original                             // [1, 2, 3] — unchanged
+copy                                 // [1, 2, 3, 4]
+```
+
+The same holds for dictionaries and sets, and for arrays passed into functions — the
+callee gets its own copy and can't mutate yours unless you explicitly mark the
+parameter `inout`.
+
+```swift
+func addItem(to list: [String]) -> [String] {
+    var local = list                 // copy; `list` params are immutable
+    local.append("new")
+    return local
+}
+```
+
+<Callout type="rn">
+
+In JS, `const b = a` aliases the **same** array — `b.push(x)` mutates `a` too, and
+passing an array to a function lets it mutate your data. Swift collections behave like
+you'd *wish* JS did: assignment and function passing copy, so there's no spooky action
+at a distance. No defensive `[...a]` spreads needed.
+
+</Callout>
+
+<Callout type="note" title="Copies are cheap (copy-on-write)">
+
+Don't worry about the performance cost. Swift's standard collections use
+**copy-on-write**: the copy shares the same underlying storage until one side actually
+mutates, at which point only the mutated copy is duplicated. You get value semantics
+with the cost profile of references for the common read-only case.
+
+</Callout>
+
+Because they're value types, collections also get `==` structural equality for free
+(when their elements are `Equatable`) — `[1, 2] == [1, 2]` is `true`, unlike JS where
+array equality is reference identity.

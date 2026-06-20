@@ -1,0 +1,353 @@
+---
+title: "Navigation"
+description: "Pushing screens, presenting sheets and alerts, and driving the stack from state with NavigationStack."
+eyebrow: "SwiftUI"
+---
+
+Navigation in modern SwiftUI is data-driven: a stack of screens is a value you observe and mutate,
+not an imperative `navigation.push()` you call. If you've used React Navigation's stack navigator,
+the mental model maps almost one-to-one — but the screen list lives in your state, and the UI
+is a function of it. This page covers pushing, modals, alerts, and programmatic control.
+
+## NavigationStack & NavigationLink
+
+A `NavigationStack` is a managed stack of screens — push new ones on top, pop to go back. The
+back button, large title, and edge-swipe-back gesture are all automatic. The simplest
+`NavigationLink` takes a label and a destination view to push:
+
+```swift
+NavigationStack {
+    List(store.tasks) { task in
+        NavigationLink(task.title) {
+            TaskDetailView(task: task)      // pushed when tapped
+        }
+    }
+    .navigationTitle("Tasks")
+}
+```
+
+<Callout type="rn">
+
+```jsx
+<Stack.Navigator>
+  <Stack.Screen name="Tasks" component={TaskList} />
+  <Stack.Screen name="Detail" component={TaskDetail} />
+</Stack.Navigator>
+```
+
+`NavigationStack` is your `Stack.Navigator`; `NavigationLink` is `navigation.push()` / `<Link>`.
+You don't register screens up front or write pop logic — the stack handles the back button and
+gesture for you.
+
+</Callout>
+
+<Callout type="note">
+
+`.navigationTitle` and `.toolbar` only work *inside* a `NavigationStack` because the stack owns
+the navigation bar. Attach them to the stack's **content**, not to the `NavigationStack` itself.
+
+</Callout>
+
+## Value-based links & navigationDestination
+
+The label-and-closure form couples each link to a hardcoded destination. The scalable pattern
+separates *what data* you're navigating to from *which view* renders it. A `NavigationLink(value:)`
+pushes a value; a single `.navigationDestination(for:)` maps that value type to a destination:
+
+```swift
+NavigationStack {
+    List {
+        NavigationLink("Mint", value: Color.mint)
+        NavigationLink("Pink", value: Color.pink)
+        NavigationLink("Teal", value: Color.teal)
+    }
+    .navigationDestination(for: Color.self) { color in
+        ColorDetail(color: color)
+    }
+    .navigationTitle("Colors")
+}
+```
+
+The value type must be `Hashable`. You can register multiple destinations for different types on
+the same stack — SwiftUI routes by the value's type:
+
+```swift
+.navigationDestination(for: Color.self)  { color  in ColorDetail(color: color) }
+.navigationDestination(for: Recipe.self) { recipe in RecipeDetailView(recipe: recipe) }
+```
+
+<Callout type="rn">
+
+This is RN's `navigation.navigate("Detail", { params })` decoupled into two halves. The link carries
+the *params* (the value); `.navigationDestination(for:)` is the *screen registration* that says
+"a `Recipe` renders as `RecipeDetailView`." One registration handles every link that pushes that type.
+
+</Callout>
+
+## Programmatic navigation with NavigationPath
+
+Bind a `path` to the stack and navigation becomes ordinary state — the stack *is* the array. Push
+by appending, pop by removing, reset to root by emptying it. Use a typed array (`[Color]`) for a
+single value type, or `NavigationPath` for a type-erased mix of `Hashable` types:
+
+```swift
+struct ContentView: View {
+    @State private var path = NavigationPath()
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            List {
+                NavigationLink("Mint", value: Color.mint)
+                NavigationLink("Apple Pie", value: Recipe.applePie)
+            }
+            .navigationDestination(for: Color.self)  { ColorDetail(color: $0) }
+            .navigationDestination(for: Recipe.self) { RecipeDetailView(recipe: $0) }
+        }
+    }
+}
+```
+
+Mutate the path from anywhere you hold the binding:
+
+```swift
+path.append(Color.teal)        // push a screen
+path.removeLast()              // pop one
+path.removeLast(path.count)    // pop to root  (NavigationPath)
+path = NavigationPath()        // pop to root  (alternate, fresh path)
+```
+
+For a typed array the equivalents are `path.append(_:)`, `path.removeLast()`, and `path = []`. A
+common pattern is to hold the path in an `@Observable` model so deep links and "go home" buttons can
+drive it from outside the view:
+
+```swift
+@Observable
+class Router {
+    var path = NavigationPath()
+    func popToRoot() { path = NavigationPath() }
+}
+```
+
+<Callout type="rn">
+
+The `path` is your navigation state, just like `useNavigationState` or a navigation ref. `append`
+is `push`, `removeLast` is `pop`, emptying it is `popToRoot()`. Because it's plain state, deep
+linking is "decode a URL into values, assign the array" — no imperative dispatch.
+
+</Callout>
+
+## Titles & toolbars
+
+`.navigationTitle` sets the bar title; `.toolbar` populates bar buttons via `ToolbarItem`, where
+`placement` decides which side they land on:
+
+```swift
+List(store.tasks) { task in /* ... */ }
+    .navigationTitle("Tasks")
+    .navigationBarTitleDisplayMode(.large)   // .large | .inline | .automatic
+    .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("Add", systemImage: "plus") { showSheet = true }
+        }
+        ToolbarItem(placement: .topBarLeading) {
+            EditButton()
+        }
+    }
+```
+
+Common placements: `.topBarLeading`, `.topBarTrailing`, `.primaryAction` (semantic — system picks
+the prominent slot), `.cancellationAction`, `.confirmationAction`, and `.bottomBar`.
+
+<Callout type="rn">
+
+`.toolbar` is your `screenOptions.headerLeft` / `headerRight`. Instead of passing header components
+through screen options, you declare the buttons inline on the screen content. `placement` is the
+declarative version of choosing left vs. right.
+
+</Callout>
+
+## NavigationSplitView
+
+For iPad and Mac, `NavigationSplitView` gives a multi-column layout — sidebar plus detail — that
+automatically collapses to a single stack on a compact iPhone width:
+
+```swift
+NavigationSplitView {
+    List(folders, selection: $selectedFolder) { folder in
+        Text(folder.name).tag(folder)
+    }
+    .navigationTitle("Folders")
+} detail: {
+    if let selectedFolder {
+        FolderDetailView(folder: selectedFolder)
+    } else {
+        Text("Select a folder")
+    }
+}
+```
+
+There's also a three-column form (sidebar / content / detail). On iPhone the columns stack, so
+selection drives a push — you get adaptive layout for free.
+
+<Callout type="note">
+
+Reach for `NavigationSplitView` only when you actually want a master-detail layout on large screens.
+For a plain push-pop flow, `NavigationStack` is the right tool everywhere.
+
+</Callout>
+
+## Sheets & full-screen covers
+
+A sheet is a card that slides up over the current screen. Drive it with a boolean binding via
+`.sheet(isPresented:)`, or with optional `Identifiable` data via `.sheet(item:)` — the latter both
+shows the sheet *and* hands you the unwrapped value, avoiding the "boolean plus a separate
+selectedItem state" dance:
+
+```swift
+struct ContentView: View {
+    @State private var showAdd = false
+    @State private var editing: Task?      // Identifiable
+
+    var body: some View {
+        List(store.tasks) { task in
+            Button(task.title) { editing = task }
+        }
+        .toolbar {
+            Button("Add") { showAdd = true }
+        }
+        // boolean-driven
+        .sheet(isPresented: $showAdd) {
+            AddTaskView()
+        }
+        // data-driven: presented whenever `editing` is non-nil
+        .sheet(item: $editing) { task in
+            EditTaskView(task: task)
+        }
+    }
+}
+```
+
+`.fullScreenCover(isPresented:)` is the same idea but covers the whole screen with no swipe-to-dismiss
+(good for onboarding or media). `.presentationDetents` lets a sheet rest at defined heights:
+
+```swift
+.sheet(isPresented: $showFilters) {
+    FiltersView()
+        .presentationDetents([.medium, .large])   // half-height, then full
+        .presentationDragIndicator(.visible)
+}
+```
+
+<Callout type="rn">
+
+`.sheet` is conditionally rendering a `<Modal>`, but declarative — you bind state instead of
+toggling a `visible` prop and rendering children. `.sheet(item:)` is the clean version of "open a
+modal for *this* row." `.presentationDetents([.medium, .large])` is `@gorhom/bottom-sheet`'s
+`snapPoints`, built in. `.fullScreenCover` is `<Modal presentationStyle="fullScreen">`.
+
+</Callout>
+
+## Alerts, dialogs & popovers
+
+Alerts and confirmation dialogs are declarative: bind a boolean and describe the buttons — you don't
+call an imperative `Alert.alert()`. A `.alert` is a centered modal for a single decision;
+`.confirmationDialog` is the action-sheet-style list of choices from the bottom:
+
+```swift
+.alert("Delete task?", isPresented: $showAlert) {
+    Button("Delete", role: .destructive) { delete() }
+    Button("Cancel", role: .cancel) { }
+} message: {
+    Text("This can't be undone.")
+}
+
+.confirmationDialog("Sort by", isPresented: $showSort, titleVisibility: .visible) {
+    Button("Name")      { sort = .name }
+    Button("Date")      { sort = .date }
+    Button("Cancel", role: .cancel) { }
+}
+```
+
+A `.popover` presents content anchored to its source view (a true popover on iPad/Mac; it adapts to a
+sheet on compact iPhone). Bind it with `isPresented` or `item`:
+
+```swift
+Button("Info") { showInfo = true }
+    .popover(isPresented: $showInfo) {
+        InfoView().padding()
+    }
+```
+
+<Callout type="rn">
+
+There's no imperative `Alert.alert(title, msg, buttons)` here — you set a boolean `true` to show it,
+and the `role: .destructive` / `.cancel` styling is built in. `.confirmationDialog` is RN's
+`ActionSheetIOS.showActionSheetWithOptions`, declarative and cross-platform.
+
+</Callout>
+
+## Dismissing a screen
+
+To close a sheet or pop the current screen from inside the presented view, read the
+`@Environment(\.dismiss)` action and call it. The child doesn't need to know *how* it was presented —
+the same call pops a pushed view or closes a sheet:
+
+```swift
+struct EditTaskView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Form {
+            // fields...
+        }
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") { save(); dismiss() }
+            }
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }
+            }
+        }
+    }
+}
+```
+
+<Callout type="warn" title="Where you read it matters">
+
+`dismiss` acts on the *current* presentation, so read it **inside** the presented view. Declaring it
+in a parent and calling it from a sheet's content closure won't dismiss the sheet — the action is
+scoped to the environment where you read it.
+
+</Callout>
+
+<Callout type="rn">
+
+`@Environment(\.dismiss)` is `navigation.goBack()`, but you get it from the environment rather than a
+`navigation` prop. One call handles both "pop this pushed screen" and "close this modal" — no need to
+branch on how the screen arrived.
+
+</Callout>
+
+## Choosing the right tool
+
+| Goal | API |
+| --- | --- |
+| Push a screen on tap | `NavigationLink("Label") { Destination() }` |
+| Push by data + central routing | `NavigationLink(value:)` + `.navigationDestination(for:)` |
+| Push / pop from code | `NavigationStack(path:)` with `NavigationPath` |
+| Master-detail on iPad/Mac | `NavigationSplitView` |
+| Modal card (resizable) | `.sheet(isPresented:)` / `.sheet(item:)` + `.presentationDetents` |
+| Cover whole screen | `.fullScreenCover` |
+| Single yes/no decision | `.alert` |
+| List of actions | `.confirmationDialog` |
+| Anchored info bubble | `.popover` |
+| Close current screen | `@Environment(\.dismiss)` |
+
+<Callout type="warn" title="NavigationView is deprecated">
+
+The old `NavigationView` (and the `NavigationLink(isActive:)` / `tag:selection:` patterns built on it)
+is deprecated as of iOS 16. Use `NavigationStack` for push-pop flows and `NavigationSplitView` for
+multi-column layouts. They give you real programmatic control via `path`, which `NavigationView`
+never had cleanly.
+
+</Callout>

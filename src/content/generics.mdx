@@ -1,0 +1,356 @@
+---
+title: "Generics"
+description: "Type-safe, reusable code that works across many types — Swift generics, constraints, associated types, and the opaque/existential split."
+eyebrow: "Swift Language"
+---
+
+Generics let you write one piece of code that works over many types while keeping full
+static type information. The first half of this maps almost one-to-one onto TypeScript
+generics. The second half — `some`, `any`, and associated types — is where Swift goes
+somewhere TS has no equivalent.
+
+## Why generics
+
+Without generics you have two bad options: duplicate a function per type, or fall back to
+a type-erased catch-all (`Any` in Swift, `any`/`unknown` in TS) and lose every guarantee.
+Generics give you reuse *and* precise types — the compiler tracks the real type all the way
+through.
+
+```swift
+// Duplicated — don't do this
+func firstInt(_ items: [Int]) -> Int? { items.first }
+func firstString(_ items: [String]) -> String? { items.first }
+
+// Type-erased — works, but the caller loses the element type
+func firstAny(_ items: [Any]) -> Any? { items.first }
+
+// Generic — one definition, and the return type stays precise
+func firstOrNil<T>(_ items: [T]) -> T? { items.first }
+```
+
+<Callout type="rn">
+
+This is exactly the motivation for generics in TypeScript. `[Any]` is the `any[]` trap —
+it compiles but you've thrown away the element type. The generic version mirrors TS:
+
+```ts
+function firstOrNil<T>(items: T[]): T | undefined {
+  return items[0]
+}
+```
+
+Same syntax, same payoff.
+
+</Callout>
+
+## Generic functions
+
+A type parameter list goes in angle brackets after the function name. The compiler infers
+`T` from the call site, so you almost never write it explicitly:
+
+```swift
+func firstOrNil<T>(_ items: [T]) -> T? {
+    items.first
+}
+
+firstOrNil([1, 2, 3])      // T = Int   →  Int?
+firstOrNil(["a", "b"])     // T = String → String?
+
+func swapValues<T>(_ a: inout T, _ b: inout T) {
+    let tmp = a; a = b; b = tmp
+}
+
+func pair<A, B>(_ a: A, _ b: B) -> (A, B) { (a, b) }
+pair(1, "x")               // (Int, String)
+```
+
+`A` and `B` are independent parameters — multiple type parameters are just comma-separated.
+Names are conventionally single uppercase letters (`T`, `U`, `V`) or descriptive (`Element`,
+`Key`, `Value`) when meaning matters.
+
+<Callout type="note">
+
+`inout` passes a mutable reference for the duration of the call (write-back on return) — it
+is not a C pointer. You call it with `&value`: `swapValues(&x, &y)`.
+
+</Callout>
+
+## Generic types
+
+Structs, classes, and enums can be generic too. The type parameter is part of the type's
+identity, so `Stack<Int>` and `Stack<String>` are distinct types:
+
+```swift
+struct Stack<Element> {
+    private var items: [Element] = []
+
+    var isEmpty: Bool { items.isEmpty }
+    var count: Int { items.count }
+
+    mutating func push(_ item: Element) { items.append(item) }
+    mutating func pop() -> Element? { items.popLast() }
+    func peek() -> Element? { items.last }
+}
+
+var ints = Stack<Int>()
+ints.push(1)
+ints.push(2)
+ints.pop()                 // Optional(2)
+
+var names = Stack()        // ⛔️ can't infer Element with no input
+var names2: Stack<String> = Stack()   // ✅ annotate instead
+```
+
+You can extend a generic type and refer to its parameter by name. Add constraints in the
+extension to unlock extra API only when the element type supports it:
+
+```swift
+extension Stack {
+    var top: Element? { peek() }
+}
+
+extension Stack where Element: Equatable {
+    func contains(_ item: Element) -> Bool { items.contains(item) }
+}
+```
+
+<Callout type="rn">
+
+A generic class/struct is your `class Stack<Element>` or `interface Box<T>` in TS. The one
+real difference: Swift value types (`struct`) get copy-on-write semantics for free, so a
+`Stack<Int>` behaves like an independent value, not a shared reference.
+
+</Callout>
+
+## Type constraints
+
+A bare `T` can do almost nothing — you can't compare it, hash it, or sort it, because the
+compiler can't assume those capabilities. Constraints require conformance to a protocol (or
+a class), which *adds* what you're allowed to do:
+
+```swift
+// T must be Comparable, so `>` is available
+func maxValue<T: Comparable>(_ a: T, _ b: T) -> T {
+    a > b ? a : b
+}
+
+// Multiple constraints with &
+func describeUnique<T: Hashable & CustomStringConvertible>(_ items: [T]) -> String {
+    Set(items).map(\.description).joined(separator: ", ")
+}
+```
+
+You can also constrain a parameter to a protocol directly instead of naming a type
+parameter — `some Protocol` in parameter position is shorthand for a generic:
+
+```swift
+// These two signatures are equivalent
+func render<V: View>(_ view: V) { /* ... */ }
+func render(_ view: some View)  { /* ... */ }
+```
+
+<Callout type="rn">
+
+`<T: Comparable>` is TS's `<T extends Comparable>`. The mental model is the same: a
+constraint is an upper bound that grants capabilities. `Hashable & CustomStringConvertible`
+is an intersection type, exactly like TS `A & B`.
+
+</Callout>
+
+## `where` clauses
+
+For anything beyond a simple conformance, use a `where` clause. It can constrain a type
+parameter, constrain an *associated* type of one, or require two types to be equal — none
+of which fit in the angle brackets:
+
+```swift
+// Same constraint, written as a where clause (handy when there are several)
+func sortedCopy<T>(_ items: [T]) -> [T] where T: Comparable {
+    items.sorted()
+}
+
+// Constrain the element type of a generic Sequence parameter
+func allCaps<S>(_ seq: S) -> [String]
+    where S: Sequence, S.Element == String {
+    seq.map { $0.uppercased() }
+}
+
+// Two collections whose elements must match
+func startsWith<A, B>(_ a: A, _ b: B) -> Bool
+    where A: Collection, B: Collection, A.Element == B.Element,
+          A.Element: Equatable {
+    a.starts(with: b)
+}
+```
+
+The `S.Element == String` form (a same-type constraint) is the key thing angle-bracket
+syntax can't express — it reaches *into* an associated type, which we'll cover next.
+
+## Associated types
+
+A protocol can't take angle-bracket parameters. Instead it declares an `associatedtype`: a
+placeholder that each conformer fills in. This is the generic mechanism for protocols, and
+it's everywhere in the standard library:
+
+```swift
+protocol Container {
+    associatedtype Item
+    var count: Int { get }
+    mutating func add(_ item: Item)
+    subscript(_ i: Int) -> Item { get }
+}
+
+struct IntBox: Container {
+    private var items: [Int] = []
+    var count: Int { items.count }
+    mutating func add(_ item: Int) { items.append(item) }   // Item inferred as Int
+    subscript(_ i: Int) -> Int { items[i] }
+}
+```
+
+You can constrain an associated type at the point of declaration, and — since Swift 5.7 —
+expose it as a *primary associated type* in angle brackets so callers can pin it:
+
+```swift
+protocol Container2 {
+    associatedtype Item: Equatable     // constrained associated type
+    mutating func add(_ item: Item)
+}
+
+protocol Producer<Output> {            // Output is a primary associated type
+    associatedtype Output
+    func make() -> Output
+}
+
+func runStringProducer(_ p: some Producer<String>) -> String { p.make() }
+```
+
+<Callout type="rn">
+
+TS doesn't separate "generic type" from "protocol with an associated type" — an `interface
+Container<Item>` covers both. Swift splits them: angle brackets on concrete types,
+`associatedtype` on protocols. A primary associated type (`Producer<Output>`) is the bridge
+back to the familiar `Container<Item>` feel. See
+[Protocols & Extensions](/protocols-extensions) for how conformance is declared.
+
+</Callout>
+
+<Callout type="note">
+
+The standard library is built on this. `Collection` has `associatedtype Element`,
+`Sequence` has an `Iterator`, and SwiftUI's `View` has `associatedtype Body` — which is the
+reason `body` returns `some View`, covered next.
+
+</Callout>
+
+## Opaque types: `some`
+
+`some Protocol` is an *opaque return type*: "I return one specific concrete type that
+conforms to this protocol, and the compiler knows exactly what it is — but I'm not telling
+you its name." Every SwiftUI `body` uses it:
+
+```swift
+struct Greeting: View {
+    var body: some View {        // concrete type is some giant VStack<...> generic
+        VStack {
+            Text("Hello")
+            Text("World")
+        }
+    }
+}
+
+func evens() -> some Collection<Int> {
+    (1...10).filter { $0.isMultiple(of: 2) }   // concrete type is [Int]
+}
+```
+
+The guarantee `some` gives you over a plain protocol type: **type identity is preserved**.
+The caller doesn't know the name, but the compiler does, so it stays fast (no boxing) and
+all the elements are the same concrete type. The rule for the author: every `return` path
+must produce the **same** underlying type.
+
+```swift
+// ⛔️ Won't compile — two different concrete types behind one `some`
+func shape(_ big: Bool) -> some Shape {
+    big ? Circle() : Rectangle()   // error: branches return different types
+}
+```
+
+<Callout type="warn" title="some hides the type from the caller, not the compiler">
+
+`some View` is resolved at compile time to a single concrete type. That's the opposite of a
+runtime-flexible return. If you genuinely need to return different concrete types from
+different branches, you need `any` (next section) or a wrapper like `AnyView`.
+
+</Callout>
+
+## Existentials: `any` vs `some`
+
+`any Protocol` is an *existential* (a "box"): a value of some type conforming to the
+protocol, decided and possibly changing at runtime. It trades type identity and a little
+performance for genuine heterogeneity:
+
+```swift
+let shapes: [any Shape] = [Circle(), Rectangle()]   // ✅ different types in one array
+
+func makeShape(_ big: Bool) -> any Shape {
+    big ? Circle() : Rectangle()                    // ✅ branches may differ
+}
+```
+
+The difference is fundamental: `some` is one fixed type the compiler tracks; `any` is a box
+that can hold different conforming types over its lifetime.
+
+| | `some Protocol` (opaque) | `any Protocol` (existential) |
+|---|---|---|
+| Underlying type | one fixed type, known to compiler | varies at runtime |
+| Cost | no boxing — fast | boxed, dynamic dispatch |
+| Heterogeneous collections | no | yes (`[any Shape]`) |
+| Branches may return different types | no | yes |
+| Default reach-for | **prefer this** | only when you truly need it |
+
+Modern guidance (Swift 5.7+): **reach for `some` first.** Use it for parameters
+(`some View`), for returns where one concrete type comes out, and wherever you'd otherwise
+write a bare generic. Drop to `any` only when you need to store mixed concrete types
+together or decide the type at runtime. The explicit `any` keyword exists precisely to make
+that performance/flexibility tradeoff visible at the call site.
+
+<Callout type="rn">
+
+There is **no TypeScript analog** for the `some`/`any` split. TS erases types at runtime, so
+a value typed as an interface is always effectively a box — there's no opaque, identity-
+preserving return. The closest mental hook: `some Protocol` is like a generic return inferred
+once and locked in; `any Protocol` is like typing a value as the interface itself and
+accepting dynamic dispatch.
+
+</Callout>
+
+## The standard library is generic
+
+Most of the types you use daily are generics with friendly sugar over them. Knowing the real
+generic shape makes the constraints and method signatures readable:
+
+```swift
+let xs: [Int]          = [1, 2, 3]   // sugar for Array<Int>
+let ys: Array<Int>     = [1, 2, 3]   // identical
+
+let maybe: Int?        = 7           // sugar for Optional<Int>
+let maybe2: Optional<Int> = 7        // identical
+
+let table: [String: Int] = ["a": 1] // sugar for Dictionary<String, Int>
+
+let result: Result<Data, Error> = .success(Data())
+```
+
+Their signatures are generic all the way down: `Array<Element>`, `Optional<Wrapped>`,
+`Dictionary<Key, Value>`, `Set<Element>`, and `Result<Success, Failure>`. When you read
+`func map<U>(_ transform: (Element) -> U) -> [U]` on `Array`, you're seeing exactly the
+generic-function mechanics from the top of this page applied to a generic type's `Element`.
+
+<Callout type="tip">
+
+When a standard-library error message mentions `Element`, `Wrapped`, `Key`, or `Value`, it's
+naming an associated type or a generic parameter — not magic. Map it back to the concrete
+type at your call site and the message usually decodes immediately.
+
+</Callout>

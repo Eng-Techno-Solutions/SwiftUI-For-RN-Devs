@@ -1,0 +1,418 @@
+---
+title: "Functions & Closures"
+description: "Declaring functions, the argument-label system, and closures — Swift's arrow functions and callbacks, with capture lists and escaping."
+eyebrow: "Swift Language"
+---
+
+Functions and closures are the same idea you know from JavaScript — named blocks and inline
+lambdas — but Swift adds argument labels, value-returning tuples, and explicit rules about
+how closures capture and escape. Once those click, SwiftUI's syntax stops looking magical.
+
+## Declaring functions
+
+A function is declared with `func`, parameters are typed `name: Type`, and the return type
+comes after `->`. Omit `->` entirely for a function that returns nothing (`Void`):
+
+```swift
+func greet(name: String) -> String {
+    return "Hi, \(name)"
+}
+
+func log(message: String) {        // no `->` means returns Void
+    print(message)
+}
+
+let msg = greet(name: "Ada")       // "Hi, Ada"
+```
+
+If the body is a single expression, you can drop `return` — the expression is the result:
+
+```swift
+func double(_ x: Int) -> Int { x * 2 }     // implicit return
+```
+
+<Callout type="rn">
+
+JS:
+
+```jsx
+const greet = (name) => `Hi, ${name}`
+```
+
+Swift puts the return type after the arrow and the body in braces. The big surprise is the
+*call site*: `greet(name: "Ada")`, not `greet("Ada")`. That's argument labels — next section.
+
+</Callout>
+
+## Argument labels
+
+Every parameter has an **external name** (the label callers must write) and an **internal
+name** (the variable used inside the body). By default they're the same. You can split them
+to make call sites read like sentences, or suppress the label with `_`:
+
+```swift
+// label == internal name (default)
+func greet(name: String) { }
+greet(name: "Ada")
+
+// external label `from`/`to`, internal `start`/`end`
+func move(from start: Int, to end: Int) {
+    let distance = end - start             // internal names in the body
+    print(distance)
+}
+move(from: 0, to: 10)                       // reads like a sentence
+
+// `_` suppresses the label — JS-style positional call
+func double(_ x: Int) -> Int { x * 2 }
+double(5)
+```
+
+This is why so much of the standard library reads naturally: `text.hasPrefix("Sw")`,
+`names.sorted(by: <)`, `move(from:to:)`. The label is part of the function's identity —
+`move(from:to:)` and `move(to:from:)` are two different functions.
+
+<Callout type="rn">
+
+JS calls are positional: `move(0, 10)` — you have to read the signature to know which is
+which. Swift labels make it unambiguous at the call site: `move(from: 0, to: 10)`. When you
+want plain positional JS-style calls, prefix the parameter with `_`.
+
+</Callout>
+
+<Callout type="note" title="Naming convention">
+
+A parameter that has a default value should keep a label (it can be omitted, so it needs a
+name to stay grammatical). Conversely, the first argument often reads best with `_` when the
+function name already implies it: `array.firstIndex(of: x)`, not `array.firstIndex(value: x)`.
+
+</Callout>
+
+## Default values & variadics
+
+Parameters can declare a default, so callers omit them. Defaulted parameters don't have to be
+last, but in practice you put them after the required ones:
+
+```swift
+func make(title: String, done: Bool = false, priority: Int = 0) -> String {
+    "\(done ? "[x]" : "[ ]") \(title) (p\(priority))"
+}
+
+make(title: "Buy milk")                       // "[ ] Buy milk (p0)"
+make(title: "Ship it", done: true)            // "[x] Ship it (p0)"
+make(title: "Urgent", priority: 5)            // skip `done`, set `priority`
+```
+
+A **variadic** parameter (`Type...`) accepts zero or more values and arrives as an array:
+
+```swift
+func sum(_ numbers: Int...) -> Int {
+    numbers.reduce(0, +)                       // `numbers` is [Int] inside
+}
+sum(1, 2, 3, 4)        // 10
+sum()                  // 0
+```
+
+<Callout type="rn">
+
+`Bool = false` is a default parameter — same as JS `function make(title, done = false)`.
+`Int...` is the rest parameter `(...numbers)` you spread in JS, except inside the function it's
+already a typed array. No `arguments` object, no spread needed at the call site.
+
+</Callout>
+
+## inout parameters
+
+Parameters are constants by default — you can't reassign them, and value types (structs,
+`Int`, `String`, arrays) are passed as **copies**. To mutate the caller's variable, mark the
+parameter `inout` and pass it with `&`:
+
+```swift
+func increment(_ value: inout Int, by amount: Int = 1) {
+    value += amount
+}
+
+var counter = 10
+increment(&counter, by: 5)     // counter is now 15
+
+func swapValues(_ a: inout Int, _ b: inout Int) {
+    (a, b) = (b, a)
+}
+var x = 1, y = 2
+swapValues(&x, &y)             // x == 2, y == 1
+```
+
+<Callout type="warn" title="inout is not pass-by-reference">
+
+`inout` copies the value in, lets you mutate the copy, then copies it back out when the
+function returns (copy-in-copy-out). You can only pass a `var` (not a `let` or a literal),
+and you can't pass the same variable to two `inout` parameters. Reach for it sparingly —
+returning a new value is usually clearer.
+
+</Callout>
+
+## Returning multiple values
+
+A function returns one thing, but that thing can be a **tuple** — the idiomatic way to return
+several related values without declaring a struct. Label the members so callers read them by
+name:
+
+```swift
+func stats(of scores: [Int]) -> (min: Int, max: Int, average: Double) {
+    let total = scores.reduce(0, +)
+    return (scores.min() ?? 0,
+            scores.max() ?? 0,
+            Double(total) / Double(scores.count))
+}
+
+let result = stats(of: [70, 90, 85])
+result.max          // 90  — by label
+result.0            // 70  — by position
+let (lo, hi, _) = stats(of: [1, 2, 3])   // destructure, ignore average with `_`
+```
+
+<Callout type="rn">
+
+This is JS returning an object and destructuring it: `const { min, max } = stats(scores)`.
+Swift tuples give you the same shape for free, with labels *and* positional access. For
+anything that outlives one function, prefer a `struct` (see
+[Structs, Classes & Enums](/structs-classes-enums)).
+
+</Callout>
+
+## Functions as first-class values
+
+Functions are values. They have a **function type** written `(ParamTypes) -> ReturnType`, and
+you can store them in variables, pass them as arguments, and return them:
+
+```swift
+func add(_ a: Int, _ b: Int) -> Int { a + b }
+
+let op: (Int, Int) -> Int = add     // store a function in a variable
+op(2, 3)                            // 5
+
+// take a function as a parameter
+func apply(_ value: Int, using transform: (Int) -> Int) -> Int {
+    transform(value)
+}
+apply(5, using: double)             // 10  — pass `double` by name
+
+// return a function (a "factory")
+func adder(_ amount: Int) -> (Int) -> Int {
+    func addAmount(_ x: Int) -> Int { x + amount }
+    return addAmount
+}
+let addTen = adder(10)
+addTen(5)                           // 15
+```
+
+<Callout type="rn">
+
+Identical to JS, where functions are values you pass and return. `(Int) -> Int` is just a
+TypeScript function type, `(x: number) => number`. The only twist: Swift writes the type
+explicitly and uses it everywhere — `Array.map` is literally declared to take a
+`(Element) -> T`.
+
+</Callout>
+
+## Closures
+
+A **closure** is an inline, unnamed function — Swift's arrow function. Full form: the
+signature lives *inside* the braces, with the body separated by `in`:
+
+```swift
+let add = { (a: Int, b: Int) -> Int in
+    a + b
+}
+add(2, 3)        // 5
+```
+
+Swift infers types from context, so you can usually shed the annotations, and from there the
+syntax compresses dramatically:
+
+```swift
+let nums = [1, 2, 3, 4]
+
+// 1. fully written out
+nums.map({ (n: Int) -> Int in return n * 2 })
+
+// 2. inferred types, implicit return
+nums.map({ n in n * 2 })
+
+// 3. shorthand argument names $0, $1, ...
+nums.map({ $0 * 2 })
+
+// 4. trailing closure — last arg moves outside the ()
+nums.map { $0 * 2 }
+```
+
+`$0`, `$1`, `$2` are positional **shorthand argument names** when you don't name the
+parameters. A single-expression closure has an **implicit return**.
+
+<Callout type="rn">
+
+JS: `const add = (a, b) => a + b`. Swift: `{ (a, b) in a + b }` — `in` replaces the arrow and
+goes *inside* the braces. `arr.map(n => n * 2)` becomes `arr.map { $0 * 2 }`. The `$0`
+shorthand is like skipping the parameter list of a tiny lambda.
+
+</Callout>
+
+### Trailing & multiple trailing closures
+
+When a closure is the **last** argument, move it outside the parentheses. When it's the
+*only* argument, drop the `()` entirely. This is exactly why SwiftUI reads the way it does:
+
+```swift
+// these are equivalent:
+Button(action: { print("tapped") }, label: { Text("Go") })
+
+Button(action: { print("tapped") }) {     // trailing closure for `label`
+    Text("Go")
+}
+```
+
+Swift 5.3 added **multiple trailing closures**: the first is unlabeled, the rest keep their
+labels outside the parentheses — great for callback pairs like success/failure:
+
+```swift
+fetchUser(id: 42) { user in
+    print("loaded \(user)")
+} onError: { error in
+    print("failed: \(error)")
+}
+```
+
+<Callout type="rn">
+
+The single trailing closure is JS's "callback as last arg" pattern — `setTimeout(() => {},
+500)` — but cleaner because the braces hang off the call. Multiple trailing closures resemble
+passing `{ onSuccess, onError }` as a config object, except they stay as positional/labeled
+closures.
+
+</Callout>
+
+## Capturing values & capture lists
+
+A closure **captures** the variables it references from its surrounding scope, by reference,
+keeping them alive:
+
+```swift
+func makeCounter() -> () -> Int {
+    var count = 0
+    return {
+        count += 1        // captures and mutates `count`
+        return count
+    }
+}
+let next = makeCounter()
+next()   // 1
+next()   // 2  — `count` persists between calls
+```
+
+With reference types (classes), capturing `self` strongly can create a **retain cycle**: the
+object holds the closure, the closure holds the object, so neither is ever freed. Break it
+with a **capture list** — `[weak self]` (becomes optional, may go nil) or `[unowned self]`
+(non-optional, assumes it outlives the closure):
+
+```swift
+final class Loader {
+    var onDone: (() -> Void)?
+
+    func start() {
+        // self -> onDone -> self  ==> leak
+        onDone = { [weak self] in
+            guard let self else { return }     // safely unwrap
+            self.finish()
+        }
+    }
+
+    func finish() { }
+}
+```
+
+<Callout type="warn" title="Retain cycles">
+
+A strong `self` inside a closure that `self` also stores is the classic Swift memory leak
+(`self -> closure -> self`). Use `[weak self]` for closures that outlive the call —
+stored callbacks, async completions, timers — and `guard let self else { return }` to unwrap.
+Short-lived closures like `map`/`filter` don't need this; they finish immediately.
+
+</Callout>
+
+## @escaping closures
+
+By default a closure parameter is **non-escaping**: it must run before the function returns,
+and the compiler won't let you store it. Mark it `@escaping` when the closure outlives the
+call — stored in a property, dispatched to another queue, or kept for an async callback:
+
+```swift
+var handlers: [() -> Void] = []
+
+func register(_ handler: @escaping () -> Void) {   // stored => must escape
+    handlers.append(handler)
+}
+
+func loadData(completion: @escaping (Result<Data, Error>) -> Void) {
+    DispatchQueue.global().async {                 // runs after return
+        completion(.success(Data()))
+    }
+}
+```
+
+<Callout type="note" title="Why the annotation exists">
+
+Non-escaping is the safe default: the compiler knows the closure can't outlive the call, so
+it can optimize and you can reference `self` without a capture list. `@escaping` is the
+opt-in for callbacks that fire later — and it's exactly when you also need `[weak self]`.
+Modern Swift increasingly replaces escaping completion handlers with `async`/`await` (see
+[Concurrency](/concurrency)).
+
+</Callout>
+
+<Callout type="rn">
+
+`@escaping` has no JS equivalent because JS never tracks closure lifetimes. Mentally: a
+non-escaping closure is a synchronous `.forEach` callback; an `@escaping` one is the function
+you hand to `addEventListener`, `setTimeout`, or a Promise `.then` — it's stored and called
+later.
+
+</Callout>
+
+## Higher-order functions
+
+The standard library's collection transforms take closures — same names and ideas as JS, with
+trailing-closure syntax and `$0`:
+
+```swift
+let nums = [1, 2, 3, 4, 5]
+
+let doubled = nums.map { $0 * 2 }              // [2, 4, 6, 8, 10]
+let evens   = nums.filter { $0 % 2 == 0 }      // [2, 4]
+let sum     = nums.reduce(0) { $0 + $1 }       // 15  ($0 = running, $1 = next)
+let sum2    = nums.reduce(0, +)                // 15  — operator as a closure
+
+// sorted(by:) returns a new sorted array (sort() mutates in place)
+let desc    = nums.sorted(by: >)               // [5, 4, 3, 2, 1]
+let people  = ["Sam", "Al", "Bo"].sorted { $0.count < $1.count }   // ["Al", "Bo", "Sam"]
+
+// compactMap drops nils — map + filter for optionals
+let raw     = ["1", "x", "3"]
+let parsed  = raw.compactMap { Int($0) }       // [1, 3]  — "x" dropped
+```
+
+| Function | What it does | JS equivalent |
+| --- | --- | --- |
+| `map` | transform each element | `Array.map` |
+| `filter` | keep elements matching a predicate | `Array.filter` |
+| `reduce` | fold to a single value | `Array.reduce` |
+| `sorted(by:)` | return a new sorted array | `[...arr].sort(cmp)` |
+| `compactMap` | map, then drop `nil` results | `map().filter(Boolean)` |
+| `flatMap` | map, then flatten one level | `Array.flatMap` |
+
+<Callout type="rn">
+
+`map`, `filter`, `reduce`, `flatMap` are the JS methods you already use — same semantics. Two
+differences: `sorted(by:)` returns a *new* array (Swift's in-place version is `sort()`), and
+`compactMap` is the clean way to map-and-drop-nils, which in JS you fake with
+`.map(...).filter(Boolean)`. See [Collections](/collections) for the full API.
+
+</Callout>

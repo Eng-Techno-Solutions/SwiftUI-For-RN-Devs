@@ -1,0 +1,540 @@
+---
+title: "To-Do App"
+description: "A complete, build-along Tasks app that assembles every concept — model, observable store, file persistence, list, add sheet, and the app entry point."
+eyebrow: "Build It"
+---
+
+This is the capstone: one small, real app that puts every concept on the site to work.
+We'll build a **Tasks** app in four files — model, store, screens, and entry point — the
+same separation of concerns you'd use in production. Every snippet is complete and
+compiles on Swift 5.9+/iOS 17+. By the end you'll have tasks that persist across launches,
+add-and-delete flows, and an empty state — assembled so a reader can actually run it.
+
+## What we're building
+
+A single-screen Tasks app with the features you'd ship in v1:
+
+- A scrolling **list** of tasks, each a row with a checkbox and title.
+- **Tap to toggle** done — the title gets a strikethrough.
+- **Swipe to delete** a task.
+- An **Add** button that opens a **sheet** with an autofocused text field and Save/Cancel.
+- **Validation**: Save is disabled until you type a non-empty title.
+- An **empty state** when there are no tasks.
+- **Persistence**: tasks are saved to a JSON file and reloaded on launch.
+
+The architecture is three layers: a `Task` value type (data), a `TaskStore` reference type
+(logic + persistence), and SwiftUI views (presentation). Views never touch the file system;
+the store never touches the UI. That split is the whole point.
+
+<Callout type="rn">
+
+The mental model is identical to a React Native app: a plain data type, a store
+(Zustand/Context) that owns the array and the mutations, and dumb components that render it
+and call store actions. We're rebuilding that exact shape in Swift — only the syntax is new.
+
+</Callout>
+
+## The data model
+
+A task is a value: copy it, compare it, encode it. That's a `struct`. We make it
+`Identifiable` so [Lists & ScrollViews](/lists) can track rows without a key extractor, and
+`Codable` so it can serialize to JSON for free (see [Structs, Classes & Enums](/structs-classes-enums)).
+
+```swift
+import Foundation
+
+struct Task: Identifiable, Codable {
+    let id: UUID
+    var title: String
+    var isDone: Bool
+    let createdAt: Date
+
+    init(title: String) {
+        self.id = UUID()
+        self.title = title
+        self.isDone = false
+        self.createdAt = Date()
+    }
+}
+```
+
+The `init(title:)` lets call sites write `Task(title: "Buy milk")` while the synthesized
+memberwise init still exists for decoding. `id` and `createdAt` are `let` — they never change
+after creation; `title` and `isDone` are `var` because the user edits them.
+
+<Callout type="note">
+`Codable` is automatic here because every stored property (`UUID`, `String`, `Bool`, `Date`)
+is itself `Codable`. You write zero serialization code — the compiler synthesizes
+`encode(to:)` and `init(from:)`. See [Persistence](/persistence) for the full story.
+</Callout>
+
+<Callout type="rn">
+
+This is your TypeScript model plus serialization in one line:
+
+```jsx
+type Task = { id: string; title: string; isDone: boolean; createdAt: string }
+```
+
+But `Codable` gives you `JSON.parse`/`JSON.stringify` type-safely for free — no manual
+mapping, no `zod` schema to keep in sync. `UUID()` is your `crypto.randomUUID()`.
+
+</Callout>
+
+## The store
+
+The store owns the array and every mutation. It's a `class` (shared, reference identity —
+many views read and mutate the *same* instance) annotated with `@Observable` so SwiftUI
+tracks exactly which properties each view reads and re-renders only those — see
+[State](/state).
+
+```swift
+import Observation
+
+@Observable
+class TaskStore {
+    var tasks: [Task] = []
+
+    func add(title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        tasks.append(Task(title: trimmed))
+    }
+
+    func toggle(_ task: Task) {
+        guard let index = tasks.firstIndex(where: { $0.id == task.id }) else { return }
+        tasks[index].isDone.toggle()
+    }
+
+    func delete(at offsets: IndexSet) {
+        tasks.remove(atOffsets: offsets)
+    }
+}
+```
+
+<Callout type="warn" title="Mutate by index, not the copy">
+In `toggle`, we find the index and mutate `tasks[index]` rather than the `task` parameter.
+`task` is a **copy** — `struct` has value semantics, so changing it wouldn't touch the array.
+Writing back through `tasks[index]` mutates the real element. This is the value-vs-reference
+lesson from [Structs, Classes & Enums](/structs-classes-enums) showing up in real code.
+</Callout>
+
+<Callout type="rn">
+An `@Observable class` is your Zustand store or Context value: it holds state (`tasks`) and
+actions (`add`, `toggle`, `delete`). The difference is automatic, per-property subscriptions —
+a view re-renders only because it read the property that changed, with no selectors to write.
+</Callout>
+
+### Adding JSON-file persistence
+
+Right now the array lives only in memory. Let's persist it to a JSON file in the Documents
+directory: **load on init**, and **save on every change** via a `didSet` observer. This is the
+canonical `Codable` + `FileManager` pattern.
+
+```swift
+import Foundation
+import Observation
+
+@Observable
+class TaskStore {
+    var tasks: [Task] = [] {
+        didSet { save() }          // save whenever the array changes
+    }
+
+    /// File URL: <app>/Documents/tasks.json
+    private static var fileURL: URL {
+        URL.documentsDirectory.appending(path: "tasks.json")
+    }
+
+    init() {
+        load()
+    }
+
+    // MARK: - Mutations
+
+    func add(title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        tasks.append(Task(title: trimmed))
+    }
+
+    func toggle(_ task: Task) {
+        guard let index = tasks.firstIndex(where: { $0.id == task.id }) else { return }
+        tasks[index].isDone.toggle()
+    }
+
+    func delete(at offsets: IndexSet) {
+        tasks.remove(atOffsets: offsets)
+    }
+
+    // MARK: - Persistence
+
+    private func load() {
+        do {
+            let data = try Data(contentsOf: Self.fileURL)
+            tasks = try JSONDecoder().decode([Task].self, from: data)
+        } catch {
+            tasks = []             // no file yet (first launch) — start empty
+        }
+    }
+
+    private func save() {
+        do {
+            let data = try JSONEncoder().encode(tasks)
+            try data.write(to: Self.fileURL, options: [.atomic])
+        } catch {
+            print("Failed to save tasks: \(error)")
+        }
+    }
+}
+```
+
+A few things to notice: `URL.documentsDirectory` is the modern shorthand for the app's
+Documents folder. `didSet` fires after any mutation to `tasks` — including the `tasks[index]`
+write inside `toggle` and the `remove(atOffsets:)` inside `delete` — so a single `save()` hook
+covers every code path. The `.atomic` write option means the file is replaced all-at-once, so a
+crash mid-write can't corrupt it.
+
+<Callout type="warn">
+`load()` runs in `init`, which sets `tasks` and would normally trigger `didSet` → `save()`.
+That's harmless here (it just re-writes identical data), but in `init` Swift does **not** call
+`didSet` for the initial property assignment — only for later mutations. The first real save
+happens when the user adds or toggles a task.
+</Callout>
+
+<Callout type="rn">
+
+This is `AsyncStorage.setItem("tasks", JSON.stringify(tasks))` on every change and
+`JSON.parse(await AsyncStorage.getItem("tasks"))` on startup — but synchronous, type-safe, and
+file-backed instead of a key-value blob:
+
+```jsx
+useEffect(() => { AsyncStorage.setItem("tasks", JSON.stringify(tasks)) }, [tasks])
+```
+
+The `didSet` observer *is* that effect — it runs whenever `tasks` changes, no dependency array
+to get wrong.
+
+</Callout>
+
+<Callout type="note" title="Prefer SwiftData for anything bigger">
+
+Hand-rolled JSON is perfect for a small app like this. For real apps, swap it for **SwiftData**
+and let the framework own persistence. The model becomes a `class` marked `@Model`, views query
+it with `@Query`, and the app provides a container — no `save()`/`load()` at all:
+
+```swift
+import SwiftData
+
+@Model
+final class Task {
+    var id: UUID = UUID()
+    var title: String
+    var isDone: Bool = false
+    var createdAt: Date = Date()
+    init(title: String) { self.title = title }
+}
+
+// In a view:
+@Environment(\.modelContext) private var context
+@Query(sort: \Task.createdAt) private var tasks: [Task]
+// Add:    context.insert(Task(title: "Buy milk"))
+// Delete: context.delete(tasks[i])   // auto-saved
+```
+
+Then attach `.modelContainer(for: Task.self)` to the app's `WindowGroup`. See
+[Persistence](/persistence) for the full migration.
+
+</Callout>
+
+## The row view
+
+A row is presentation only — it takes a `Task` to display and an `onToggle` closure to call.
+It owns no state, which keeps it trivial to reason about and reuse.
+
+```swift
+import SwiftUI
+
+struct TaskRow: View {
+    let task: Task
+    let onToggle: () -> Void      // a callback, like onPress
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack {
+                Image(systemName: task.isDone ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(task.isDone ? .green : .secondary)
+                Text(task.title)
+                    .strikethrough(task.isDone)
+                    .foregroundStyle(task.isDone ? .secondary : .primary)
+                Spacer()
+            }
+            .contentShape(Rectangle())   // make the whole row tappable
+        }
+        .buttonStyle(.plain)             // a row, not a tinted button
+    }
+}
+```
+
+`Image(systemName:)` pulls an SF Symbol — `checkmark.circle.fill` when done, `circle` when not.
+`.contentShape(Rectangle())` extends the tap target across the full row (including the trailing
+empty space the `Spacer` creates), and `.buttonStyle(.plain)` strips the default blue tint so it
+reads as a list row.
+
+<Callout type="rn">
+
+`TaskRow` is a dumb presentational component: props in (`task`, `onToggle`), no internal state.
+That's exactly the React pattern:
+
+```jsx
+function TaskRow({ task, onToggle }) {
+  return <Pressable onPress={onToggle}>{/* checkbox + title */}</Pressable>
+}
+```
+
+`onToggle: () -> Void` is `onToggle: () => void`. Passing the callback down — rather than
+handing the row the whole store — keeps it reusable and testable.
+
+</Callout>
+
+## The root screen
+
+Now assemble the list. `ContentView` reads the store from the [environment](/state), wraps a
+`List` of `TaskRow`s in a [NavigationStack](/navigation), and shows an empty state when there's
+nothing yet. The `+` toolbar button opens the add sheet (built in the next section) by flipping a
+local `@State` boolean.
+
+```swift
+import SwiftUI
+
+struct ContentView: View {
+    @Environment(TaskStore.self) private var store
+    @State private var showingAdd = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(store.tasks) { task in
+                    TaskRow(task: task) {
+                        store.toggle(task)
+                    }
+                }
+                .onDelete(perform: store.delete)   // swipe-to-delete
+            }
+            .overlay {
+                if store.tasks.isEmpty {
+                    ContentUnavailableView(
+                        "No Tasks Yet",
+                        systemImage: "checklist",
+                        description: Text("Tap + to add your first task.")
+                    )
+                }
+            }
+            .navigationTitle("Tasks")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Add Task", systemImage: "plus") {
+                        showingAdd = true
+                    }
+                }
+            }
+            .sheet(isPresented: $showingAdd) {
+                AddTaskView()
+            }
+        }
+    }
+}
+```
+
+The pieces all came from earlier pages: `ForEach` over `store.tasks` keyed by `Identifiable.id`,
+`.onDelete(perform:)` wired straight to `store.delete(at:)` (its signature already takes an
+`IndexSet`), `ContentUnavailableView` for the empty state, and a `.sheet(isPresented:)` driven by
+state. `AddTaskView` reads the same store from the environment, so we don't pass anything into it.
+
+<Callout type="note">
+`.onDelete(perform: store.delete)` works because `delete(at:)` has the exact signature SwiftUI
+expects — `(IndexSet) -> Void`. We can pass the method reference directly instead of wrapping it
+in a closure. That's why we designed the store method to take an `IndexSet` in the first place.
+</Callout>
+
+<Callout type="rn">
+
+`ContentUnavailableView` is the polished empty state you usually hand-roll in RN:
+
+```jsx
+{tasks.length === 0 && <EmptyState title="No Tasks Yet" />}
+```
+
+`.overlay { if … }` is conditional rendering layered on top of the list — the list stays mounted
+so its scroll position and chrome are preserved, while the placeholder shows only when empty.
+
+</Callout>
+
+## The add-task flow
+
+The add sheet is its own screen: a `Form` with one `TextField`, an autofocused field via
+[@FocusState](/controls), and Save/Cancel buttons in the toolbar. Save is disabled until the
+title has real content — validation as UX, enforced by the `.disabled` modifier.
+
+```swift
+import SwiftUI
+
+struct AddTaskView: View {
+    @Environment(TaskStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var title = ""
+    @FocusState private var titleFocused: Bool
+
+    private var canSave: Bool {
+        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Task title", text: $title)
+                    .focused($titleFocused)
+                    .onSubmit(save)               // return key saves
+            }
+            .navigationTitle("New Task")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save", action: save)
+                        .disabled(!canSave)       // validation
+                }
+            }
+            .onAppear { titleFocused = true }     // autofocus the field
+        }
+    }
+
+    private func save() {
+        guard canSave else { return }
+        store.add(title: title)
+        dismiss()
+    }
+}
+```
+
+Walking the flow: the sheet appears, `.onAppear` sets `titleFocused = true` which raises the
+keyboard and focuses the field, the user types (Save enables the moment `canSave` flips true),
+and either tapping **Save** or hitting **return** calls `save()`, which appends to the store and
+dismisses. **Cancel** just dismisses — nothing is written. Because `@Environment(\.dismiss)` is
+read *inside* the presented view, it correctly closes this sheet (see [Navigation](/navigation)).
+
+<Callout type="warn">
+Read `@Environment(\.dismiss)` **inside** the sheet's view, not in the parent that presented it.
+The action is scoped to the presentation where it's read — declaring it in `ContentView` and
+trying to call it here wouldn't close the sheet.
+</Callout>
+
+<Callout type="rn">
+
+The whole sheet maps cleanly to a modal screen:
+
+```jsx
+const [title, setTitle] = useState("")
+const inputRef = useRef(null)
+useEffect(() => inputRef.current?.focus(), [])      // autofocus
+<TextInput ref={inputRef} value={title} onChangeText={setTitle} />
+<Button title="Save" disabled={!title.trim()} onPress={save} />
+```
+
+`@FocusState` + `.focused($titleFocused)` is the `ref` + `.focus()` dance. `.disabled(!canSave)`
+is `disabled={!title.trim()}`. `dismiss()` is `navigation.goBack()`.
+
+</Callout>
+
+## Wiring state down
+
+`ContentView` and `AddTaskView` both reach the same store via `@Environment(TaskStore.self)` —
+no initializer threading. The app injects one instance at the root, and any descendant reads it
+by type. That's the dependency-injection path from [State](/state): own the store once with
+`@State` at the top, provide it with `.environment(_:)`, consume it anywhere below.
+
+Where do `$` bindings come in? The store is reference-typed and `@Observable`, so reads need no
+wrapper — `store.tasks` just works and tracks automatically. You only need a `Binding` when a
+control writes *back* into a property. Here that's the `TextField`, but it binds to local
+`@State` (`$title`), not the store — we intentionally keep the draft title in the sheet and only
+commit it through `store.add(title:)` on Save. If you wanted a control bound directly to a store
+property, you'd add `@Bindable var store = store` inside `body` and use `$store.someFlag`.
+
+<Callout type="rn">
+`.environment(store)` + `@Environment(TaskStore.self)` is `<StoreProvider>` +
+`useContext(StoreContext)` — but keyed by the object's *type*, so there's no context object to
+create. Reading `store.tasks` "subscribes" the view automatically; you never wrap reads.
+</Callout>
+
+## The app entry point
+
+The `@main` struct is where the store is born and injected. We own it with `@State` so the single
+instance survives every re-render, and hand it to the view tree with `.environment(_:)`.
+
+```swift
+import SwiftUI
+
+@main
+struct TasksApp: App {
+    @State private var store = TaskStore()
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environment(store)     // inject by type for the whole app
+        }
+    }
+}
+```
+
+Because `TaskStore.init()` calls `load()`, the moment the app launches the saved JSON is read
+back and the list is populated — persistence is wired with zero extra code in the view layer.
+
+<Callout type="warn">
+Own the store with `@State`, not a plain `let`. `@State` keeps the one instance alive across
+SwiftUI's constant struct re-creation. A `let store = TaskStore()` would risk a fresh store on
+re-evaluation — and re-running `load()` from disk each time.
+</Callout>
+
+<Callout type="rn">
+`@main struct TasksApp: App` is your `App.tsx` root with the provider wrapped around the
+navigator. `WindowGroup { ContentView().environment(store) }` is
+`<StoreProvider><RootNavigator /></StoreProvider>`. One store, created once, injected once.
+</Callout>
+
+## Run it and trace the data flow
+
+That's the whole app: `Task` (model), `TaskStore` (store + persistence), `TaskRow` /
+`ContentView` / `AddTaskView` (views), and `TasksApp` (entry point). Press <Kbd>⌘R</Kbd>, add a
+task, tap a row to toggle it, swipe to delete, and relaunch — your tasks are still there.
+
+Trace a single toggle to see every concept fire at once: you tap a `TaskRow` → its `Button`
+calls `onToggle` → which runs `store.toggle(task)` → the store mutates `tasks[index].isDone` →
+the `didSet` observer writes the JSON file → and because `store` is `@Observable`, SwiftUI
+re-runs `body`, `ForEach` diffs by `id`, and only the one changed row re-renders with its new
+strikethrough and green check. State in, UI out, persistence on the side.
+
+<Callout type="rn">
+This is React's core promise — **UI is a function of state** — realized end to end. The store is
+your Zustand/Context, `@State` is `useState`, `onToggle` is `onPress`, `ForEach` keyed by `id` is
+`.map()` with `key`, and `didSet` is your persistence `useEffect`. You already knew the
+architecture; this page was just the Swift syntax for it.
+</Callout>
+
+## Where to go next
+
+You have a working app. Extend it by pulling in the rest of the reference:
+
+- **Add a detail screen** — push a `TaskDetailView` with `NavigationLink` and edit fields with
+  `@Bindable`. See [Navigation](/navigation).
+- **Swap to SwiftData** — replace the hand-rolled JSON store with `@Model` + `@Query`, as
+  sketched above. See [Persistence](/persistence).
+- **Add priorities** — model them as an `enum` with associated colors and group the list by
+  `Section`. See [Structs, Classes & Enums](/structs-classes-enums) and [Lists & ScrollViews](/lists).
+- **Sync from an API** — load tasks with `async`/`await` and pull-to-refresh. See
+  [Concurrency](/concurrency) and [Networking](/networking).
+- **Polish input** — add a notes field, a date picker, and inline editing. See
+  [Controls & Input](/controls).

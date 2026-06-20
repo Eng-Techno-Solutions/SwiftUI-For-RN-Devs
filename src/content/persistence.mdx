@@ -1,0 +1,366 @@
+---
+title: "Persistence"
+description: "Saving data that survives app restarts — preferences with @AppStorage, JSON files with FileManager, and a real database with SwiftData."
+eyebrow: "Data & Networking"
+---
+
+In React Native you reach for `AsyncStorage`, MMKV, the file system, or a SQLite-backed
+library like WatermelonDB depending on the size and shape of your data. Apple's platforms
+have the same spectrum, and the right choice is just as size-driven: `@AppStorage` for a
+handful of preferences, a `Codable` JSON file for small model lists, and **SwiftData** for
+anything you need to query, sort, or relate. This page walks all three, plus where secrets
+go.
+
+## @AppStorage & UserDefaults
+
+`UserDefaults` is a small, synchronous key/value store backed by a `.plist` on disk —
+the place for user preferences and lightweight flags. `@AppStorage` is the SwiftUI property
+wrapper over it: read or write the value and the view both **persists** the change and
+**re-renders**.
+
+```swift
+struct SettingsView: View {
+    @AppStorage("username") private var username = ""
+    @AppStorage("isDarkMode") private var isDarkMode = false
+    @AppStorage("fontSize") private var fontSize = 14.0
+
+    var body: some View {
+        Form {
+            TextField("Name", text: $username)       // persists automatically
+            Toggle("Dark mode", isOn: $isDarkMode)
+            Slider(value: $fontSize, in: 9...32)
+        }
+    }
+}
+```
+
+The default value you assign is the fallback used when the key has never been written.
+The supported types are deliberately narrow: `String`, `Int`, `Double`, `Bool`, `Data`,
+`URL`, and `RawRepresentable` types whose raw value is `String` or `Int` (so an `enum` with
+a `String`/`Int` raw value works directly).
+
+```swift
+enum Theme: String { case light, dark, system }
+
+@AppStorage("theme") private var theme: Theme = .system   // enum with String raw value
+```
+
+<Callout type="rn">
+
+`@AppStorage` is `AsyncStorage` / MMKV bound directly to a view — but **synchronous** and
+**reactive**. There's no `await`, and no manual re-read after a write:
+
+```jsx
+// React Native
+const [name, setName] = useState("")
+useEffect(() => { AsyncStorage.getItem("name").then(v => v && setName(v)) }, [])
+const update = (v) => { setName(v); AsyncStorage.setItem("name", v) }
+```
+
+In SwiftUI the wrapper is the source of truth and the persistence in one line.
+
+</Callout>
+
+Outside a view, talk to the store directly. The getters return zero-values
+(`false`, `0`, `nil`) when a key is missing, so check existence explicitly if that matters:
+
+```swift
+UserDefaults.standard.set(true, forKey: "seenIntro")
+let seen = UserDefaults.standard.bool(forKey: "seenIntro")   // false if never set
+
+// distinguish "unset" from "false":
+if UserDefaults.standard.object(forKey: "seenIntro") == nil { /* first launch */ }
+```
+
+<Callout type="warn" title="Don't abuse it">
+
+`UserDefaults` loads its entire backing store into memory. It is for **small** preference
+data — kilobytes, not megabytes. Do **not** store large arrays, images, downloaded blobs,
+or your app's primary data model here. Reach for a file or SwiftData instead. Also: it's
+**not secure** — never put tokens or passwords in it (see [Secrets](#secrets-go-in-the-keychain)).
+
+</Callout>
+
+`@AppStorage` is the persistence layer that sits underneath the state system — see
+[State](/state) for how it composes with `@State`, `@Binding`, and `@Observable`.
+
+## Saving files with FileManager
+
+When the data is a list of model objects rather than a flat preference, encode your
+`Codable` types to JSON `Data` and write that to a file in the app's **documents
+directory** — a per-app sandbox that survives launches and is included in backups.
+
+```swift
+struct Task: Codable, Identifiable {
+    let id: UUID
+    var title: String
+    var isDone: Bool
+}
+
+func fileURL() -> URL {
+    URL.documentsDirectory.appending(path: "tasks.json")
+}
+
+func save(_ tasks: [Task]) throws {
+    let data = try JSONEncoder().encode(tasks)
+    try data.write(to: fileURL(), options: [.atomic])    // .atomic = no half-written file
+}
+
+func load() throws -> [Task] {
+    let url = fileURL()
+    guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+    let data = try Data(contentsOf: url)
+    return try JSONDecoder().decode([Task].self, from: data)
+}
+```
+
+`URL.documentsDirectory` is the modern shorthand (iOS 16+). The longhand, useful when you
+need other directories or finer control, goes through `FileManager`:
+
+```swift
+let docs = try FileManager.default.url(
+    for: .documentsDirectory,
+    in: .userDomainMask,
+    appropriateFor: nil,
+    create: true
+)
+let url = docs.appending(path: "tasks.json")
+```
+
+<Callout type="note" title="Pick the right directory">
+
+`.documentsDirectory` is for user-generated data you want backed up. Use
+`.cachesDirectory` for regenerable data the OS may purge under storage pressure, and
+`FileManager.default.temporaryDirectory` for scratch files. Choosing the wrong one inflates
+the user's iCloud backup or loses data unexpectedly.
+
+</Callout>
+
+<Callout type="rn">
+
+This is RN's `FileSystem` (`expo-file-system` / `react-native-fs`): `documentsDirectory`
+maps to Expo's `FileSystem.documentDirectory`, and `data.write(to:)` is
+`writeAsStringAsync`. The big difference is **`Codable`** — you get type-checked JSON
+encode/decode for free, no `JSON.parse` + hand-validation:
+
+```jsx
+// React Native
+const path = FileSystem.documentDirectory + "tasks.json"
+await FileSystem.writeAsStringAsync(path, JSON.stringify(tasks))
+const raw = await FileSystem.readAsStringAsync(path)
+const tasks = JSON.parse(raw)   // any — no compile-time shape
+```
+
+Swift's decode throws if the JSON doesn't match `[Task].self`, catching bad data at the boundary.
+
+</Callout>
+
+## SwiftData: the modern database
+
+Once your data needs **querying, sorting, filtering, or relationships**, stop hand-rolling
+file I/O and use **SwiftData** (iOS 17+). You describe your model as a class, and SwiftData
+handles persistence, change tracking, and live UI updates. It's the spiritual successor to
+Core Data, built for Swift and SwiftUI.
+
+### Define a @Model
+
+Annotate a class with `@Model`. Every stored property becomes a persisted attribute
+automatically — no schema files, no migrations to write for simple changes.
+
+```swift
+import SwiftData
+
+@Model
+final class Task {
+    var title: String
+    var isDone: Bool
+    var createdAt: Date
+
+    init(title: String, isDone: Bool = false) {
+        self.title = title
+        self.isDone = isDone
+        self.createdAt = .now
+    }
+}
+```
+
+<Callout type="note">
+
+`@Model` only works on a **class**, not a `struct` — it needs reference semantics so that
+edits to a fetched object are tracked and saved. This is one of the few places in SwiftUI
+where you deliberately use a class over a value type.
+
+</Callout>
+
+### Set up the ModelContainer
+
+The `ModelContainer` is the database connection. Declare it once at the app entry point with
+`.modelContainer(for:)`, listing your model types. SwiftData creates the store on first
+launch and injects a `modelContext` into the environment for every view below.
+
+```swift
+@main
+struct MyApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+        .modelContainer(for: Task.self)
+    }
+}
+```
+
+### Query, insert, and delete
+
+Inside a view, `@Query` is a **live** fetch — the view re-renders automatically whenever
+matching data changes. `@Environment(\.modelContext)` gives you the context to insert and
+delete. SwiftData autosaves these mutations for you.
+
+```swift
+struct TaskListView: View {
+    @Query(sort: \Task.createdAt, order: .reverse) private var tasks: [Task]
+    @Environment(\.modelContext) private var context
+
+    var body: some View {
+        List {
+            ForEach(tasks) { task in
+                Text(task.title)
+            }
+            .onDelete { offsets in
+                for index in offsets {
+                    context.delete(tasks[index])   // auto-saves
+                }
+            }
+        }
+        .toolbar {
+            Button("Add") {
+                context.insert(Task(title: "New task"))   // auto-saves
+            }
+        }
+    }
+}
+```
+
+Filter with a `#Predicate` — a type-safe, compiler-checked condition (not a string):
+
+```swift
+@Query(
+    filter: #Predicate<Task> { !$0.isDone },
+    sort: \Task.createdAt
+) private var openTasks: [Task]
+```
+
+<Callout type="rn">
+
+`@Query` is your reactive ORM hook — a WatermelonDB observable query or a Realm `useQuery`
+result that re-renders on change, with no manual reload. `@Model` replaces both the SQLite
+schema **and** the `Codable` + file plumbing once your data grows relationships or needs
+filtering. The mental map: AsyncStorage/MMKV → `@AppStorage`, FileSystem JSON → `FileManager`,
+SQLite/Realm/WatermelonDB → **SwiftData**.
+
+</Callout>
+
+### Fetching outside a view
+
+`@Query` only works inside SwiftUI views. Elsewhere (a service, a background task), use a
+`FetchDescriptor` against the context directly — note it's a `throws` call:
+
+```swift
+let descriptor = FetchDescriptor<Task>(
+    predicate: #Predicate { !$0.isDone },
+    sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+)
+descriptor.fetchLimit = 50
+let openTasks = try context.fetch(descriptor)
+```
+
+### Relationships
+
+Connect models with `@Relationship`. SwiftData infers most relationships automatically, but
+the macro lets you set the **delete rule** — `.cascade` deletes children when the parent goes,
+`.nullify` just clears the link.
+
+```swift
+@Model
+final class Project {
+    var name: String
+
+    @Relationship(deleteRule: .cascade, inverse: \Task.project)
+    var tasks = [Task]()
+
+    init(name: String) { self.name = name }
+}
+
+@Model
+final class Task {
+    var title: String
+    var project: Project?    // the inverse side
+    // ...
+}
+```
+
+<Callout type="tip">
+
+SwiftData syncs to iCloud with almost no extra code: enable the **CloudKit** capability and
+your container backs up and syncs across a user's devices for free. One constraint — every
+relationship must be optional and every non-optional property needs a default value for
+CloudKit to accept the schema.
+
+</Callout>
+
+## Secrets go in the Keychain
+
+Tokens, passwords, and refresh credentials must **never** live in `UserDefaults` or a JSON
+file — both are plain, unencrypted, and readable on a jailbroken or backed-up device. The
+**Keychain** is the encrypted, OS-managed secure store for exactly this. It survives app
+reinstalls (unless you opt out) and is hardware-backed.
+
+```swift
+import Security
+
+func saveToken(_ token: String) {
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrAccount as String: "authToken",
+        kSecValueData as String: Data(token.utf8)
+    ]
+    SecItemDelete(query as CFDictionary)        // overwrite any existing
+    SecItemAdd(query as CFDictionary, nil)
+}
+```
+
+The raw `Security` API is verbose, so most teams wrap it in a tiny helper or use a small,
+well-audited library (`KeychainAccess`).
+
+<Callout type="rn">
+
+This is `expo-secure-store` / `react-native-keychain` — same idea, same OS-backed Keychain
+underneath. The rule is identical on both platforms: **auth tokens go in the secure store,
+never in AsyncStorage or `UserDefaults`.**
+
+</Callout>
+
+## Which storage should I use?
+
+Match the tool to the data's size and shape. When in doubt, start at the top and move down
+only when you hit a real limit.
+
+| Option | Use for | Avoid when | React Native analog |
+| --- | --- | --- | --- |
+| **`@AppStorage` / UserDefaults** | A handful of preferences, flags, simple types | Data is large, secret, or relational | `AsyncStorage` / MMKV |
+| **`Codable` JSON file** | Small/medium model lists, no querying | You need filtering, sorting, or relationships | `FileSystem` JSON write |
+| **SwiftData** | Queryable, relational, growing app data (iOS 17+) | You must support iOS 16 and earlier | Realm / WatermelonDB |
+| **Core Data** | Same as SwiftData, but pre-iOS 17 or advanced migrations | Starting fresh on iOS 17+ (use SwiftData) | SQLite / WatermelonDB |
+| **Keychain** | Tokens, passwords, secrets | Non-sensitive data (it's slower and capped) | `expo-secure-store` |
+
+<Callout type="note">
+
+**SwiftData vs Core Data:** they share the same persistence engine. SwiftData is the modern,
+Swift-native API and is the right default on iOS 17+. Core Data is still the answer if you
+support older OS versions or need its advanced migration and concurrency controls. New apps
+on current OSes should reach for SwiftData first.
+
+</Callout>
+
+Ready to put it together? The [To-Do App](/building-an-app) walks an end-to-end build that
+uses SwiftData for the task list and `@AppStorage` for its settings.

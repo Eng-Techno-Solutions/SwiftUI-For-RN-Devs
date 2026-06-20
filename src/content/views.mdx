@@ -1,0 +1,490 @@
+---
+title: "Views & Modifiers"
+description: "How SwiftUI views are built, composed, and styled — and why modifier order changes the result."
+eyebrow: "SwiftUI"
+---
+
+A SwiftUI view is a component and `body` is your render return — this is where React
+intuition takes over. The mental model maps almost one-to-one: views are cheap value-type
+descriptions, modifiers replace `className`/`style`, and SwiftUI re-runs `body` and diffs the
+result exactly like React reconciliation. This page covers building, composing, and styling
+views in depth.
+
+## The View protocol & `body`
+
+Every screen and every piece of UI is a `struct` conforming to the `View` protocol. The
+protocol has one requirement: a `body` property that returns `some View`.
+
+```swift
+import SwiftUI
+
+struct WelcomeView: View {
+    var body: some View {
+        Text("Hello, SwiftUI")
+    }
+}
+```
+
+A view is **not** the pixels on screen — it's a lightweight, immutable *description* of what
+the UI should be. SwiftUI calls `body`, gets a value back, diffs it against the previous
+description, and updates only what changed. Because views are value types (`struct`s),
+constructing one is cheap, and `body` is expected to be called often. Keep it pure: no side
+effects, no expensive work.
+
+`some View` is an *opaque return type* — it means "a specific concrete `View` type the
+compiler will figure out, but you don't have to name it." The real type of a styled stack is
+something like `ModifiedContent<VStack<TupleView<...>>, _PaddingLayout>`, which is unbearable
+to write by hand, so `some View` hides it while keeping it statically typed.
+
+<Callout type="rn">
+
+In React you write a function that returns JSX:
+
+```jsx
+function WelcomeView() {
+  return <Text>Hello, SwiftUI</Text>;
+}
+```
+
+`struct WelcomeView: View` is the component, `body` is the `return`, and `some View` is
+boilerplate like annotating `: JSX.Element`. Whatever `body` evaluates to is what renders.
+
+</Callout>
+
+<Callout type="note">
+
+`var body: some View` is a computed property, not a stored one — it's re-evaluated every
+time SwiftUI needs to render. That's the equivalent of your render function running on each
+re-render, so the same purity rules apply.
+
+</Callout>
+
+## Building views: Text, Image & stacks
+
+The primitives you'll reach for constantly are `Text`, `Image`, and the stack containers.
+
+```swift
+Text("Welcome back")                    // a string of styled text
+Text("Total: \(amount)")                // string interpolation works inline
+
+Image(systemName: "star.fill")          // SF Symbol — bundled vector icons
+Image("logo")                           // an asset from your asset catalog
+```
+
+`Image(systemName:)` pulls from **SF Symbols**, Apple's icon set of thousands of scalable
+vector glyphs — there's nothing to install. For your own assets, `Image("name")` reads from
+the asset catalog.
+
+Stacks are SwiftUI's layout primitives — there is no flexbox, but the concepts rhyme:
+
+```swift
+VStack(alignment: .leading, spacing: 8) {   // vertical — like flexDirection: 'column'
+    Text("Title").font(.headline)
+    Text("Subtitle").font(.subheadline)
+}
+
+HStack(spacing: 12) {                        // horizontal — like flexDirection: 'row'
+    Image(systemName: "person")
+    Text("Profile")
+}
+
+ZStack {                                     // depth — children stacked back-to-front
+    Color.black
+    Text("Overlay").foregroundStyle(.white)
+}
+```
+
+<Callout type="rn">
+
+`VStack` / `HStack` are a `View` with `flexDirection: 'column' | 'row'`. `ZStack` is
+`position: 'absolute'` layering — children overlap, drawn back to front. The `spacing:`
+argument is `gap`, and `alignment:` is `alignItems`. Layout gets its own page —
+[Layout](/layout).
+
+</Callout>
+
+You compose by nesting, exactly like JSX. There's no distinction between Apple's views and
+yours — both are just values that conform to `View`.
+
+## Modifiers replace className & style
+
+You style a view by chaining **modifiers** — methods that each take a view and return a new,
+wrapped view. There is no stylesheet and no `className`; styling *is* the view tree.
+
+```swift
+Text("Hello")
+    .font(.title)
+    .foregroundStyle(.blue)
+    .padding()
+    .background(.yellow)
+```
+
+Each modifier returns a brand-new view wrapping the previous one. `.padding()` doesn't mutate
+the `Text` — it returns a `ModifiedContent` that *contains* the text plus padding. This is why
+the chain reads top-to-bottom but composes inside-out.
+
+<Callout type="rn">
+
+Think of modifiers as wrapping a component in a higher-order component, not setting a style
+prop:
+
+```jsx
+// Conceptually, each modifier is another wrapper:
+<Background color="yellow">
+  <Padding>
+    <Text style={{ color: 'blue', font: 'title' }}>Hello</Text>
+  </Padding>
+</Background>
+```
+
+There is no `StyleSheet.create` and no `style={...}` object — the wrapping order is the style.
+
+</Callout>
+
+## Why order matters
+
+Because every modifier wraps the result of the previous one, **order changes the output**.
+The classic example is padding versus background:
+
+```swift
+// Padding first, THEN background → the yellow fills the padded area
+Text("Hello")
+    .padding()
+    .background(.yellow)
+
+// Background first, THEN padding → yellow hugs the text, padding is outside
+Text("Hello")
+    .background(.yellow)
+    .padding()
+```
+
+In the first version, `.padding()` grows the view, and `.background()` paints behind that
+larger view — so you get a yellow box with breathing room inside. In the second, `.background()`
+paints tightly around the text first, and `.padding()` then adds transparent space *outside*
+the yellow.
+
+The same logic applies to `.frame` then `.border`, `.background` then `.clipShape`, and so on.
+Read a modifier chain as: each line operates on the *fully-modified* view above it.
+
+<Callout type="warn" title="Order is not cosmetic">
+
+`.padding().background()` is not the same as `.background().padding()`. If a background, border,
+or shape isn't sized the way you expect, the fix is almost always reordering the modifiers, not
+adding more of them.
+
+</Callout>
+
+<Callout type="rn">
+
+In CSS, `padding` and `background-color` are independent properties on one element — order in
+the rule doesn't matter. In SwiftUI each modifier is a new layout pass on a new wrapper view,
+so order is everything. There's no single "box" with a flat set of properties.
+
+</Callout>
+
+## Common modifiers reference
+
+These are the modifiers you'll use on nearly every screen. All of them return `some View`
+(or `Font` for the font helpers) and chain freely.
+
+| Modifier | What it does | RN analogue |
+| --- | --- | --- |
+| `.padding(_:)` | Adds inset space; takes edges + amount | `padding` style |
+| `.frame(width:height:alignment:)` | Fixes size / constrains layout | `width` / `height` |
+| `.background(_:)` | Paints behind the view | `backgroundColor` |
+| `.foregroundStyle(_:)` | Sets text/symbol color or gradient | `color` |
+| `.font(_:)` | Text style or size | `fontSize` / `fontWeight` |
+| `.bold()` | Bolds text | `fontWeight: 'bold'` |
+| `.clipShape(_:)` | Clips to a shape | `borderRadius` + `overflow: 'hidden'` |
+| `.shadow(...)` | Drop shadow | `shadow*` props |
+| `.opacity(_:)` | Transparency 0–1 | `opacity` |
+| `.overlay(_:)` / `.border(_:)` | Draws on top / outlines | absolutely-positioned child |
+
+```swift
+Text("Card")
+    .padding(.horizontal, 16)               // inset only left + right by 16
+    .frame(maxWidth: .infinity)             // stretch to fill available width
+    .frame(height: 44)                      // fixed height
+    .foregroundStyle(.white)                // text color
+    .font(.headline)                        // semantic text style
+    .bold()                                 // or .fontWeight(.bold)
+    .background(.blue)                       // fill behind
+    .clipShape(.rect(cornerRadius: 12))     // rounded corners (modern API)
+    .shadow(color: .black.opacity(0.2),
+            radius: 8, x: 0, y: 4)          // soft drop shadow
+    .opacity(0.95)                          // slightly transparent
+```
+
+A few notes that trip people up:
+
+- `.padding()` with no argument applies a sensible default on all edges. Pass `.padding(20)`,
+  `.padding(.horizontal)`, or `.padding(.top, 8)` to be specific.
+- `.frame(maxWidth: .infinity)` is how you say "grow to fill" — there's no `flex: 1`.
+- For rounded corners, prefer `.clipShape(.rect(cornerRadius:))`. The old `.cornerRadius(_:)`
+  is **deprecated**.
+- `.foregroundStyle` is the modern replacement for `.foregroundColor`, and it accepts
+  gradients and hierarchical styles, not just colors.
+- `.overlay` and `.background` can take a full view, not just a color — `.overlay { Badge() }`
+  layers a view on top, aligned within the same frame.
+
+```swift
+// overlay + border with shapes
+Image("avatar")
+    .frame(width: 60, height: 60)
+    .clipShape(.circle)                         // circular crop
+    .overlay {
+        Circle().stroke(.white, lineWidth: 2)   // ring drawn on top
+    }
+
+Text("Draft")
+    .padding(8)
+    .border(.gray, width: 1)                    // simple rectangular outline
+```
+
+<Callout type="rn">
+
+`.clipShape(.circle)` plus a `Circle().stroke(...)` overlay is the SwiftUI version of
+`borderRadius: 30` with `overflow: 'hidden'` and a bordered wrapper. `.overlay {}` is roughly
+an absolutely-positioned child centered in the parent — but it participates in the same frame,
+so you don't manage `position` manually.
+
+</Callout>
+
+<Callout type="warn">
+
+`.frame` only *proposes* a size — a child can refuse it. Setting a `width`/`height` doesn't
+forcibly clip content; combine with `.clipShape` or `.clipped()` if you need hard bounds.
+This differs from RN, where a fixed `width`/`height` on a `View` is authoritative.
+
+</Callout>
+
+## Extracting subviews & passing data
+
+When `body` grows past a screenful, extract a subview. A subview is just another `struct`,
+and its stored `let` properties are its **props** — passed positionally or by label when you
+construct it.
+
+```swift
+struct ProfileCard: View {
+    let name: String                // a "prop"
+    let role: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(name).font(.headline)
+            Text(role).font(.subheadline).foregroundStyle(.secondary)
+        }
+        .padding()
+    }
+}
+
+// Used inside a parent — passing props is just constructing the struct:
+ProfileCard(name: "Ada", role: "Engineer")
+```
+
+Swift synthesizes a free **memberwise initializer** from the stored properties, so
+`ProfileCard(name:role:)` exists automatically — no `init` to write. Extracting subviews is
+also a performance lever: SwiftUI tracks dependencies per view, so a small subview re-renders
+only when *its* inputs change, not the whole screen.
+
+<Callout type="rn">
+
+`ProfileCard(name: "Ada", role: "Engineer")` is `<ProfileCard name="Ada" role="Engineer" />`.
+The `let` properties are your props, and the memberwise initializer is the prop contract. Use
+`let` for read-only props; mutable view state belongs to `@State` — see [State](/state).
+Extracting a subview is the same re-render-scoping win as splitting a big component.
+
+</Callout>
+
+## `@ViewBuilder` & conditional content
+
+The closure you pass to `VStack { ... }` isn't ordinary Swift — it's a `@ViewBuilder` closure.
+That attribute is what lets you list multiple views with no commas, no `return`, and write
+`if` / `switch` directly inside `body`.
+
+```swift
+struct StatusLabel: View {
+    let isOnline: Bool
+
+    var body: some View {
+        HStack {
+            Circle()
+                .fill(isOnline ? .green : .gray)
+                .frame(width: 8, height: 8)
+
+            if isOnline {                       // conditional content — like && in JSX
+                Text("Online")
+            } else {
+                Text("Offline").foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+```
+
+`switch` works too, and is the clean way to render per-case UI:
+
+```swift
+enum LoadState { case loading, loaded(String), failed }
+
+struct ContentLabel: View {
+    let state: LoadState
+
+    var body: some View {
+        switch state {
+        case .loading:
+            ProgressView()
+        case .loaded(let text):
+            Text(text)
+        case .failed:
+            Text("Something went wrong").foregroundStyle(.red)
+        }
+    }
+}
+```
+
+You can also mark your own helper properties or methods `@ViewBuilder` to return varied view
+trees:
+
+```swift
+@ViewBuilder
+private var footer: some View {
+    if items.isEmpty {
+        Text("No items").foregroundStyle(.secondary)
+    } else {
+        Text("\(items.count) items")
+    }
+}
+```
+
+<Callout type="rn">
+
+`@ViewBuilder` is what JSX gives you for free. In React you write
+`{isOnline ? <Online/> : <Offline/>}` and `{items.map(...)}`. SwiftUI needs the
+`@ViewBuilder` result-builder to make plain `if` / `switch` legal where a single `some View`
+is expected. The catch: a `@ViewBuilder` `if` produces a `_ConditionalContent` type, so
+SwiftUI treats the two branches as *different views* and rebuilds (loses local state) when the
+condition flips — not just a prop change.
+
+</Callout>
+
+<Callout type="warn">
+
+A `@ViewBuilder` block supports `if` and `switch`, but **not** `for` loops or arbitrary
+statements. To render a collection, use `ForEach` instead — covered in [Lists](/lists).
+
+</Callout>
+
+## Custom ViewModifier & reusable styles
+
+When the same modifier chain shows up on multiple views, package it. The idiomatic way is a
+`ViewModifier` plus a `View` extension that exposes it as a clean method.
+
+```swift
+struct CardStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding()
+            .background(.thinMaterial)
+            .clipShape(.rect(cornerRadius: 16))
+            .shadow(color: .black.opacity(0.1), radius: 8, y: 4)
+    }
+}
+
+extension View {
+    func cardStyle() -> some View {
+        modifier(CardStyle())
+    }
+}
+```
+
+`Content` is the view the modifier is applied to; you return a modified version of it from
+`body(content:)`. The `View` extension makes it read like any built-in modifier:
+
+```swift
+VStack {
+    Text("Receipt").font(.headline)
+    Text("$42.00")
+}
+.cardStyle()                    // your reusable style, applied like .padding()
+```
+
+Add parameters when the style needs to vary — keep them on the modifier and forward them
+through the extension:
+
+```swift
+struct TagStyle: ViewModifier {
+    let color: Color
+    func body(content: Content) -> some View {
+        content
+            .font(.caption).bold()
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(color.opacity(0.15))
+            .foregroundStyle(color)
+            .clipShape(.capsule)
+    }
+}
+
+extension View {
+    func tagStyle(_ color: Color) -> some View {
+        modifier(TagStyle(color: color))
+    }
+}
+
+Text("New").tagStyle(.blue)
+Text("Sale").tagStyle(.red)
+```
+
+<Callout type="rn">
+
+A `ViewModifier` + `View` extension is your reusable style abstraction — closer to a styled
+component (`styled.div`) than to a `StyleSheet` object, because it can also inject layout and
+even wrapper views, not just flat style values. Reach for it only when a chain is reused twice
+or more; a one-off chain inline is fine.
+
+</Callout>
+
+<Callout type="tip">
+
+For purely visual, parameter-driven styles (buttons, labels, toggles), SwiftUI also ships
+dedicated style protocols like `ButtonStyle` and `LabelStyle` that hook into the component's
+internal state. Use a `ViewModifier` for generic decoration; use a `*Style` protocol when you
+need the control's interaction states.
+
+</Callout>
+
+## Live previews with `#Preview`
+
+The `#Preview` macro renders your view live in Xcode's canvas — edit code, see it instantly,
+no simulator boot.
+
+```swift
+#Preview {
+    ProfileCard(name: "Ada", role: "Engineer")
+}
+
+#Preview("Dark mode") {
+    ProfileCard(name: "Ada", role: "Engineer")
+        .preferredColorScheme(.dark)
+}
+```
+
+You can declare multiple `#Preview` blocks per file — each gets a named tab in the canvas — and
+apply modifiers (color scheme, fixed frame, sample data) right in the preview to exercise edge
+cases. It's like having Storybook built into the editor; you'll iterate almost entirely here
+rather than rebuilding to the simulator.
+
+<Callout type="note">
+
+`#Preview` is the modern macro (Xcode 15+, iOS 17+). Older code uses a
+`PreviewProvider`-conforming struct with a `static var previews`. They do the same job —
+prefer `#Preview` in new code; it's far less boilerplate.
+
+</Callout>
+
+## UI is a function of state
+
+`body` is recomputed whenever the view's inputs change — that's the re-render. SwiftUI diffs
+the new description against the old and updates only what differs. It's React's reconciliation
+model, so the rule you already know carries over: **your UI is a pure function of your state.**
+The next question is how state drives those recomputations — that's [State Management](/state).

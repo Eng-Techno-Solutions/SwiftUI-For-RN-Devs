@@ -1,0 +1,386 @@
+---
+title: "State Management"
+description: "@State, $bindings, @Binding, @Observable, @Bindable, and @Environment — the data-flow tools that make SwiftUI interactive."
+eyebrow: "SwiftUI"
+---
+
+SwiftUI is declarative: your `body` is a pure function of state, and the framework
+re-runs it whenever that state changes. The whole job of state management is telling
+SwiftUI *which* values to watch and *who owns* them. This page covers every property
+wrapper you'll reach for, from a single view's local flag up to an app-wide store.
+
+## `@State` — view-owned local state
+
+`@State` is a single view's private, mutable source of truth. SwiftUI stores the value
+outside the struct (views are value types that get recreated constantly), watches it,
+and re-invokes `body` on change. You **mutate it directly** — there is no separate
+setter.
+
+```swift
+struct CounterView: View {
+    @State private var count = 0
+
+    var body: some View {
+        VStack {
+            Text("Count: \(count)")
+            Button("Increment") { count += 1 }   // mutate directly
+        }
+    }
+}
+```
+
+Always mark `@State` `private`. The value belongs to this view alone; nothing outside
+should initialize or reach into it. Use it for transient, local UI state — a toggle, a
+text field's contents, a sheet's presented flag.
+
+<Callout type="rn">
+
+In React you split value and setter:
+
+```jsx
+const [count, setCount] = useState(0)
+// ...
+<Button onPress={() => setCount(count + 1)} />
+```
+
+In SwiftUI there's no setter — you write `count += 1` and SwiftUI detects the mutation.
+Think of `@State` as `useState` where the variable is also its own setter.
+
+</Callout>
+
+<Callout type="warn" title="Don't init @State from a prop">
+Set `@State` to a default in the declaration. SwiftUI keeps the stored value across
+re-renders and ignores the initializer after first appearance, so seeding it from a
+parameter that later changes won't update it. If a child needs to track a parent value,
+use `@Binding` (below) instead.
+</Callout>
+
+## `$` — the projected value (a two-way `Binding`)
+
+Prefix any `@State` with `$` to get its **projected value**: a `Binding<Value>`, which
+is a read/write handle bundling the current value *and* a way to set it. Controls that
+need to write back to your state take a `Binding`.
+
+```swift
+struct NameForm: View {
+    @State private var name = ""
+    @State private var agreed = false
+
+    var body: some View {
+        Form {
+            TextField("Your name", text: $name)   // $ → Binding<String>
+            Toggle("I agree", isOn: $agreed)       // $ → Binding<Bool>
+            Text("Hi \(name)")                     // no $ → just the value
+        }
+    }
+}
+```
+
+Use `name` (no `$`) when you only need to read; use `$name` when a control must both
+read and write. You can drill into a binding's sub-properties too — `$user.email` is a
+`Binding<String>` into the `email` field.
+
+<Callout type="rn">
+There's no clean React analog. A `Binding` packs `value` and `setValue` into one
+object, so instead of passing `value={x} onChange={setX}` as two props you hand the
+control a single `$x`. It's the controlled-component pattern, collapsed into one handle.
+</Callout>
+
+## `@Binding` — let a child write the parent's state
+
+When a child view needs to mutate state that a parent owns, the child declares a
+`@Binding`. The parent owns the real value with `@State` and passes a binding down with
+`$`. The child reads and writes through it; both stay in sync.
+
+```swift
+struct TaskRow: View {
+    let title: String
+    @Binding var isDone: Bool          // a connection to the parent's value
+
+    var body: some View {
+        Button {
+            isDone.toggle()            // writes the PARENT's state
+        } label: {
+            Text(title).strikethrough(isDone)
+        }
+    }
+}
+
+struct TaskListView: View {
+    @State private var done = false    // owns the value
+
+    var body: some View {
+        TaskRow(title: "Buy milk", isDone: $done)   // $ passes a binding
+    }
+}
+```
+
+`@State` *owns* a value; `@Binding` *borrows* a connection to one. A `@Binding` has no
+storage of its own — it always points back at someone else's source of truth.
+
+<Callout type="rn">
+
+This is React's "lift state up, pass a setter down" — but two-way and far less wiring:
+
+```jsx
+function TaskRow({ title, isDone, onToggle }) {
+  return <Button onPress={onToggle} title={title} />
+}
+// parent:
+const [done, setDone] = useState(false)
+<TaskRow title="Buy milk" isDone={done} onToggle={() => setDone(!done)} />
+```
+
+In SwiftUI you pass `$done` once and the child writes through it directly — no callback
+prop to thread.
+
+</Callout>
+
+## `@Observable` — shared reference-type models
+
+For data that lives beyond one view and is read or mutated by many — your "store" — use
+a class annotated with the `@Observable` macro from the **Observation** framework. The
+macro instruments every stored property so SwiftUI automatically tracks exactly which
+properties each view reads, and re-renders only the views that depend on what changed.
+
+```swift
+import Observation
+
+@Observable
+class TaskStore {
+    var tasks: [Task] = []
+    var filter: Filter = .all
+
+    var visibleTasks: [Task] {        // computed properties track too
+        filter == .all ? tasks : tasks.filter(\.isDone)
+    }
+
+    func add(_ title: String) { tasks.append(Task(title: title)) }
+    func delete(_ task: Task)  { tasks.removeAll { $0.id == task.id } }
+}
+```
+
+You **create and own** the instance with `@State private var`. Even though it's a
+reference type, `@State` is the correct wrapper here — it keeps the single instance
+alive across re-renders. SwiftUI observes the properties you actually touch in `body`:
+
+```swift
+struct TaskListView: View {
+    @State private var store = TaskStore()   // create & own the store
+
+    var body: some View {
+        VStack {
+            Text("\(store.tasks.count) tasks")   // re-renders when tasks change
+            Button("Add") { store.add("New task") }
+        }
+    }
+}
+```
+
+Pass the store down to child views as a plain `let` property — no wrapper needed for
+read-only children; observation still works because the child reads the tracked
+properties.
+
+<Callout type="rn">
+An `@Observable` class is your Zustand/Redux store or a React Context value. The macro
+gives you Zustand-style automatic, fine-grained subscriptions for free: no selectors, no
+`useContext`, no `<Provider>` boilerplate. A view "subscribes" simply by reading a
+property in `body`.
+</Callout>
+
+<Callout type="note">
+It's a `class`, not a `struct` — this is exactly the shared-mutable, reference-identity
+case from [Structs, Classes & Enums](/structs-classes-enums). Value-type `struct` state
+belongs in `@State`; shared model objects are classes.
+</Callout>
+
+<Callout type="tip">
+Because dependency tracking is per-property, a view that reads only `store.filter`
+won't re-render when `store.tasks` changes. You get selector-like granularity without
+writing any selectors — keep `body` reading just what it needs.
+</Callout>
+
+## `@Bindable` — bindings into an `@Observable` object
+
+`@Observable` gives you observation, but to get a *two-way* `Binding` into one of its
+properties (for a `TextField`, `Toggle`, etc.) you need `@Bindable`. It produces the `$`
+projection for a reference type, the way `@State` does for a value type.
+
+```swift
+@Observable
+class Book: Identifiable {
+    var title = ""
+    var isAvailable = true
+}
+
+struct BookEditView: View {
+    @Bindable var book: Book           // bindings into the passed-in object
+
+    var body: some View {
+        Form {
+            TextField("Title", text: $book.title)        // $book.title → Binding
+            Toggle("Available", isOn: $book.isAvailable)
+        }
+    }
+}
+```
+
+If you only *read* the object, take it as a plain `let book: Book`. Reach for
+`@Bindable` only when you need `$` bindings to its properties. When the object comes from
+the environment, rebind it locally inside `body`:
+
+```swift
+struct TitleEditView: View {
+    @Environment(Book.self) private var book
+
+    var body: some View {
+        @Bindable var book = book                 // local bindable shadow
+        TextField("Title", text: $book.title)
+    }
+}
+```
+
+<Callout type="rn">
+There's no equivalent because React state is immutable-by-convention — you never write
+`obj.field = x`. `@Bindable` is what makes a controlled input bind straight to a model
+property, turning `$book.title` into the live `value` + `onChange` pair for that field.
+</Callout>
+
+## `@Environment` — inject by type and read built-in values
+
+`@Environment` injects shared objects and system values into any descendant view without
+threading them through every initializer — SwiftUI's dependency injection, analogous to
+React Context.
+
+Inject an `@Observable` object **by type** at the top of a hierarchy, then read it by its
+type anywhere below:
+
+```swift
+@main
+struct MyApp: App {
+    @State private var store = TaskStore()    // own it at the app root
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environment(store)           // provide by type
+        }
+    }
+}
+
+struct DeepChild: View {
+    @Environment(TaskStore.self) private var store   // consume by type
+    var body: some View { Text("\(store.tasks.count)") }
+}
+```
+
+`@Environment` also reads SwiftUI's **built-in values** by key path — these come from
+the framework, not from you:
+
+```swift
+struct DetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme   // .light / .dark
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        VStack {
+            Text(colorScheme == .dark ? "Dark" : "Light")
+            Button("Close") { dismiss() }                 // callable value
+        }
+    }
+}
+```
+
+<Callout type="rn">
+
+`.environment(store)` + `@Environment(TaskStore.self)` is `<Provider value={store}>` and
+`useContext(StoreContext)` — but keyed by the object's *type*, so there's no context
+object to create:
+
+```jsx
+const store = useContext(StoreContext)
+```
+
+Built-in values like `\.colorScheme` and `\.dismiss` are like consuming framework-level
+context (`useColorScheme()`, `navigation.goBack()`) through the same mechanism.
+
+</Callout>
+
+<Callout type="warn">
+Reading an environment object that was never injected is a runtime crash, not a compile
+error. Make sure every type you read via `@Environment(T.self)` is provided by an
+ancestor with `.environment(_:)`.
+</Callout>
+
+## `@AppStorage` — persist small values
+
+For lightweight key-value persistence (settings, flags, last-selected tab), `@AppStorage`
+wraps `UserDefaults` and behaves like `@State` that survives app launches — read it,
+write it, and views update automatically.
+
+```swift
+struct SettingsView: View {
+    @AppStorage("isDarkMode") private var isDarkMode = false
+    @AppStorage("username")   private var username = ""
+
+    var body: some View {
+        Form {
+            Toggle("Dark mode", isOn: $isDarkMode)   // $ works, persists on write
+            TextField("Username", text: $username)
+        }
+    }
+}
+```
+
+Keep it for small, simple values only. For structured or large data, see
+[Persistence](/persistence).
+
+<Callout type="rn">
+`@AppStorage` is `AsyncStorage` / `MMKV` fused with `useState`: one declaration both
+reads the stored value and re-renders on change, with no manual load/save effect.
+</Callout>
+
+## Legacy: `ObservableObject` and friends
+
+Before iOS 17 / the Observation framework, shared models used the `ObservableObject`
+protocol with `@Published` properties, owned via `@StateObject`, observed via
+`@ObservedObject`, and injected via `@EnvironmentObject`. You'll still encounter this in
+older codebases and many tutorials.
+
+```swift
+// Pre-iOS 17 style — you'll still read this in existing code:
+class TaskStore: ObservableObject {
+    @Published var tasks: [Task] = []
+}
+
+struct OldView: View {
+    @StateObject private var store = TaskStore()     // owns it
+    // @ObservedObject var store: TaskStore          // borrows a passed-in one
+    // @EnvironmentObject var store: TaskStore        // pulls from environment
+    var body: some View { Text("\(store.tasks.count)") }
+}
+```
+
+The `@Observable` macro replaces all of it: drop `ObservableObject`, delete every
+`@Published`, and the mapping is `@StateObject` → `@State`, `@ObservedObject` →
+`@Bindable` (or a plain `let` when you don't need bindings), and `@EnvironmentObject` →
+`@Environment(Type.self)`. Beyond less boilerplate, observation becomes per-property
+instead of whole-object, so views re-render far less. Prefer `@Observable` for all new
+code.
+
+## Which property wrapper?
+
+| Wrapper | Use for | React analog |
+| --- | --- | --- |
+| `@State` | local value a single view owns | `useState` |
+| `$value` | a two-way `Binding` from your `@State` | controlled `value` + setter, fused |
+| `@Binding` | a child writing the parent's value | lifted state + setter prop |
+| `@Observable` | a shared reference-type model / store | Zustand store / Context value |
+| `@Bindable` | `$` bindings into an `@Observable` object | controlled input bound to a model field |
+| `@Environment` | inject an object by type / read system values | `useContext`, framework context |
+| `@AppStorage` | persisted small key-value settings | `AsyncStorage` + `useState` |
+
+Rule of thumb: start with `@State`. Promote to `@Binding` when a child must write it,
+to an `@Observable` store when several views share it, and to `@Environment` when
+passing it down by hand gets tedious.

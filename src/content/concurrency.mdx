@@ -1,0 +1,494 @@
+---
+title: "Concurrency"
+description: "async/await, Task, structured concurrency, actors, and Swift 6 data-race safety — the modern concurrency model."
+eyebrow: "Swift Language"
+---
+
+Swift's concurrency model reads a lot like JavaScript's `async`/`await` on the surface,
+but the engine underneath is completely different. JS runs on a single thread with an
+event loop; Swift runs your `async` code across a real thread pool, and the compiler
+enforces — at build time — that you don't introduce data races. This page covers the
+syntax you'll write daily and the safety model you need to understand to avoid surprises.
+
+## async / await
+
+You mark a function `async` to say it may *suspend* — pause without blocking a thread —
+and resume later. You call it with `await`. If it can also throw, it's `async throws`
+and the call site needs `try await`:
+
+```swift
+func fetchUser(id: Int) async throws -> User {
+    let url = URL(string: "https://api.example.com/users/\(id)")!
+    let (data, _) = try await URLSession.shared.data(from: url)
+    return try JSONDecoder().decode(User.self, from: data)
+}
+
+// call site:
+let user = try await fetchUser(id: 1)
+```
+
+Every `await` is a **suspension point**: the function may pause there, the underlying
+thread is handed back to the system to do other work, and your code resumes when the
+awaited operation finishes — possibly on a *different* thread. Nothing else in your code
+runs in the gap unless you explicitly started it.
+
+<Callout type="rn">
+
+`async`/`await` work just like in JS/TS. The shape is nearly identical:
+
+```jsx
+async function fetchUser(id) {
+  const res = await fetch(`https://api.example.com/users/${id}`)
+  return res.json()
+}
+const user = await fetchUser(1)
+```
+
+Two differences: a failable async function is `async throws`, so the call is `try await`
+(not a `.catch`). And the big one — in JS `await` never moves you off the single main
+thread; in Swift your continuation can resume on a background thread, which is exactly
+why the rest of this page exists.
+
+</Callout>
+
+<Callout type="note">
+
+`await` does **not** mean "run in the background." It means "this may suspend." Whether
+work runs off the main thread depends on the function's isolation (see actors and
+`@MainActor` below), not on the `await` keyword itself.
+
+</Callout>
+
+## Starting async work: Task
+
+You can only `await` from inside an `async` context. To bridge from ordinary synchronous
+code — a button handler, `viewDidLoad`, anywhere non-`async` — wrap it in a `Task`:
+
+```swift
+Task {
+    do {
+        let user = try await fetchUser(id: 1)
+        print(user.name)
+    } catch {
+        print("failed: \(error)")
+    }
+}
+```
+
+`Task { }` starts running immediately and runs concurrently with the code that created
+it. You can hold onto the handle to read its result or cancel it later:
+
+```swift
+let handle = Task {
+    try await fetchUser(id: 1)
+}
+let user = try await handle.value   // await the result elsewhere
+handle.cancel()                     // or cancel it
+```
+
+You can hint at scheduling priority. Lower-priority tasks yield to higher-priority ones:
+
+```swift
+Task(priority: .high) { await refreshFeed() }
+Task(priority: .background) { await prefetchImages() }
+```
+
+Available priorities, high to low: `.high` (aka `.userInitiated`), `.medium`,
+`.low` (aka `.utility`), and `.background`.
+
+<Callout type="rn">
+
+`Task { }` is the closest thing to "fire off an async IIFE" — `(async () => { ... })()`
+— from a sync context. Unlike a floating promise, a `Task` is a real handle: you can
+`await handle.value`, read `handle.result`, or `handle.cancel()` it. Priorities have no
+JS equivalent because there's only one thread to schedule on.
+
+</Callout>
+
+In SwiftUI you rarely write `Task { }` by hand to load a view's data. The `.task { }`
+view modifier starts an async job when the view appears and **cancels it automatically**
+when the view disappears:
+
+```swift
+struct ProfileView: View {
+    @State private var user: User?
+
+    var body: some View {
+        content
+            .task {
+                user = try? await fetchUser(id: 1)
+            }
+    }
+}
+```
+
+See [State](/state) for how `@State` and view models drive these updates.
+
+## Structured concurrency
+
+"Structured" means child tasks are scoped to a parent: they can't outlive it, and the
+parent won't return until its children finish or are cancelled. This makes cancellation
+and error propagation automatic instead of something you wire up by hand.
+
+### async let — fixed parallel work
+
+When you know the parallel operations up front, `async let` runs them concurrently. Each
+binding starts immediately; you `await` the results where you actually use them:
+
+```swift
+async let user  = fetchUser(id: 1)        // starts now
+async let posts = fetchPosts(userID: 1)   // starts now, in parallel
+async let prefs = fetchPrefs(userID: 1)   // starts now, in parallel
+
+// suspend here until all three are ready:
+let profile = try await Profile(user: user, posts: posts, prefs: prefs)
+```
+
+<Callout type="rn">
+
+`async let` is your `Promise.all` for a *fixed* set of operations:
+
+```jsx
+const [user, posts, prefs] = await Promise.all([
+  fetchUser(1), fetchPosts(1), fetchPrefs(1),
+])
+```
+
+The work kicks off the moment you write `async let` — the `await` only marks where you
+block on the result. If you never `await` an `async let`, Swift cancels it when the scope
+exits, so nothing leaks.
+
+</Callout>
+
+### withTaskGroup — dynamic fan-out
+
+When the number of tasks is decided at runtime (a list of IDs, paginated results), use a
+task group. You add child tasks in a loop and collect their results as they complete:
+
+```swift
+func loadUsers(ids: [Int]) async throws -> [User] {
+    try await withThrowingTaskGroup(of: User.self) { group in
+        for id in ids {
+            group.addTask { try await fetchUser(id: id) }
+        }
+
+        var users: [User] = []
+        for try await user in group {     // results arrive as each finishes
+            users.append(user)
+        }
+        return users
+    }
+}
+```
+
+Use `withTaskGroup` when children can't throw, `withThrowingTaskGroup` when they can. If
+one child throws, the group cancels the rest and rethrows — you get all-or-nothing
+without manual bookkeeping.
+
+<Callout type="rn">
+
+A task group is `Promise.all` over a dynamic array, but with a key upgrade: results
+stream in via `for try await` as each finishes (closer to `Promise.allSettled` consumed
+incrementally), and one failure cancels the siblings automatically. The whole group is a
+single scope — it can't outlive the function that created it.
+
+</Callout>
+
+<Callout type="warn" title="Order isn't guaranteed">
+
+Results from a task group arrive in *completion* order, not the order you added them. If
+you need to preserve input order, return `(index, value)` pairs from each child and sort,
+or collect into a dictionary keyed by id.
+
+</Callout>
+
+## Actors
+
+An `actor` is a reference type (like a class) that protects its mutable state from data
+races. The actor serializes access to its internals: only one task touches them at a
+time. From outside the actor, every access to its state is `async` and requires `await`,
+because you might have to wait your turn:
+
+```swift
+actor ImageCache {
+    private var cache: [String: Data] = [:]
+
+    func store(_ data: Data, for key: String) {
+        cache[key] = data
+    }
+
+    func data(for key: String) -> Data? {
+        cache[key]                  // safe: synchronized inside the actor
+    }
+}
+
+let cache = ImageCache()
+await cache.store(imageData, for: "avatar")   // await — crossing the boundary
+let cached = await cache.data(for: "avatar")  // await — crossing the boundary
+```
+
+Inside the actor, code accessing `cache` is synchronous and needs no `await` — it's
+already isolated. The `await` only appears when you cross *into* the actor from outside.
+
+<Callout type="rn">
+
+JS is single-threaded, so shared mutable state is never a race — there's no `await` tax
+to read a field. Swift is genuinely multithreaded, and an `actor` is how you get that
+single-threaded *guarantee* back for one object: the compiler forces `await` on every
+external access and serializes them, so two tasks can never mutate the cache at once.
+Think of it as a built-in mutex you can't forget to lock.
+
+</Callout>
+
+<Callout type="warn" title="Re-entrancy">
+
+Actors are re-entrant: when actor code hits an `await`, it can suspend and let *another*
+task run on the same actor before resuming. State you read before an `await` may have
+changed after it. Don't assume invariants hold across a suspension point — re-check after
+awaiting.
+
+</Callout>
+
+## @MainActor — staying on the main thread
+
+UI must be touched only on the main thread. `@MainActor` is a special global actor that
+guarantees code runs there. Annotate a type, a method, or a closure:
+
+```swift
+@MainActor
+final class FeedViewModel: ObservableObject {
+    @Published var users: [User] = []
+
+    func load() async {
+        // network call hops off the main thread...
+        let fetched = try? await fetchUsers()
+        // ...and this assignment is guaranteed back on the main thread:
+        users = fetched ?? []
+    }
+}
+```
+
+You can also isolate a single function with `@MainActor func updateUI()`, or hop onto it
+explicitly for a block:
+
+```swift
+await MainActor.run {
+    progressLabel.text = "Done"
+}
+```
+
+<Callout type="note">
+
+SwiftUI `View` bodies are already `@MainActor`-isolated, and `@Observable` /
+`ObservableObject` view models are commonly marked `@MainActor` too. So when you `await` a
+background fetch inside a main-actor method and then assign to UI state, Swift inserts the
+hop back to the main thread for you — no manual `DispatchQueue.main.async`.
+
+</Callout>
+
+<Callout type="rn">
+
+This is the discipline you already follow implicitly in React Native: never call
+`setState` off the JS thread. `@MainActor` is the compiler enforcing the same rule for you
+— if you try to mutate UI state from a background context without hopping, it won't build.
+
+</Callout>
+
+## Sendable
+
+`Sendable` is the marker protocol that says "this value is safe to pass across a
+concurrency boundary." When you hand a value to another task or actor, the compiler checks
+it's `Sendable` to guarantee no shared mutable state escapes:
+
+```swift
+struct User: Sendable {        // value types of Sendable members are Sendable
+    let id: Int
+    let name: String
+}
+
+final class Counter: Sendable {   // a class is Sendable only if it's truly safe
+    let label: String             // immutable stored properties only
+    init(label: String) { self.label = label }
+}
+```
+
+Most value types (structs/enums of `Sendable` members) are `Sendable` automatically.
+Reference types are the risk: a class with mutable state is *not* `Sendable` unless you
+make it immutable or protect it with an actor.
+
+<Callout type="rn">
+
+There's no `Sendable` concept in JS because everything lives on one thread — passing an
+object to a `setTimeout` callback can never race. In Swift, `Sendable` is the compiler's
+gate at every thread boundary: pass a mutable class to another task and you'll get an
+error telling you to fix the sharing before it becomes a runtime data race.
+
+</Callout>
+
+## Cancellation
+
+Swift cancellation is **cooperative**: cancelling a task doesn't forcibly kill it. It
+flips a flag, and your code is responsible for checking that flag and stopping. Two ways
+to check:
+
+```swift
+func processBatch(_ items: [Item]) async throws {
+    for item in items {
+        try Task.checkCancellation()   // throws CancellationError if cancelled
+        await process(item)
+
+        if Task.isCancelled {          // or check the flag and bail gracefully
+            return
+        }
+    }
+}
+```
+
+Most async standard-library calls (like `URLSession`'s) check cancellation for you and
+throw automatically, so a cancelled network task usually unwinds on its own. Your job is
+to add checks inside long loops or CPU-bound work where Swift can't see a natural
+suspension point.
+
+```swift
+let download = Task { try await downloadLargeFile() }
+// later, e.g. user navigates away:
+download.cancel()
+```
+
+<Callout type="rn">
+
+There's no first-class promise cancellation in JS — you bolt on an `AbortController` and
+manually check `signal.aborted`. Swift bakes this in: `Task.isCancelled` is your
+`signal.aborted`, and structured tasks (`async let`, task groups, `.task {}`) propagate
+cancellation to their children automatically. The catch is the same — cancellation only
+takes effect where you check for it.
+
+</Callout>
+
+<Callout type="warn" title="Cancellation is not preemption">
+
+A cancelled task keeps running until it next checks `isCancelled` / `checkCancellation()`
+or hits a cancellation-aware `await`. A tight loop with no checks ignores cancellation
+entirely. Add checks where the work is long-running.
+
+</Callout>
+
+## AsyncSequence & for await
+
+An `AsyncSequence` is a stream of values that arrive over time. You iterate it with
+`for await`, suspending between elements until the next one is ready:
+
+```swift
+for await line in fileHandle.bytes.lines {
+    print(line)             // each line as it streams in
+}
+
+for try await event in eventStream {
+    handle(event)           // for await try ... when the sequence can throw
+}
+```
+
+You'll consume these from system APIs (notifications, file/byte streams, `URLSession`'s
+async bytes). To produce your own, `AsyncStream` lets you bridge a callback or delegate
+into an `AsyncSequence`.
+
+<Callout type="rn">
+
+`for await ... in` is the consumer side of an async iterator / async generator
+(`for await (const x of stream)`). Same idea as subscribing to an RxJS observable or an
+EventEmitter, but with structured backpressure and automatic cancellation when the
+enclosing task is cancelled.
+
+</Callout>
+
+## Wrapping callback APIs
+
+Plenty of older APIs (delegates, completion handlers) predate `async`/`await`.
+`withCheckedContinuation` bridges them: you get a `continuation` and call `resume` exactly
+once when the callback fires, turning the callback into a clean `await`:
+
+```swift
+func loadLocation() async -> CLLocation {
+    await withCheckedContinuation { continuation in
+        locationManager.requestLocation { location in
+            continuation.resume(returning: location)
+        }
+    }
+}
+
+// throwing variant for callbacks that can fail:
+func loadValue() async throws -> Value {
+    try await withCheckedThrowingContinuation { continuation in
+        legacyAPI.fetch { result in
+            switch result {
+            case .success(let value): continuation.resume(returning: value)
+            case .failure(let error): continuation.resume(throwing: error)
+            }
+        }
+    }
+}
+```
+
+<Callout type="warn" title="Resume exactly once">
+
+You must call `resume` **exactly once** on every path. Resume twice and it traps; never
+resume and the task hangs forever. The "checked" continuation catches these mistakes at
+runtime (use `withUnsafeContinuation` only once you've proven correctness and need the
+performance).
+
+</Callout>
+
+<Callout type="rn">
+
+This is the `new Promise((resolve, reject) => ...)` constructor pattern: wrap a
+callback-based API once, then `await` it everywhere. `resume(returning:)` is `resolve`,
+`resume(throwing:)` is `reject` — and the same rule applies: settle exactly once.
+
+</Callout>
+
+## Swift 6 data-race safety
+
+Everything above culminates in Swift 6's headline feature: **complete data-race safety,
+enforced at compile time**. In the Swift 6 language mode, the compiler tracks isolation and
+`Sendable` across every concurrency boundary and turns potential data races into build
+errors rather than rare, undebuggable runtime crashes.
+
+You don't have to flip the switch all at once. On Swift 5.9/5.10 you can opt into strict
+checking as *warnings* to migrate incrementally:
+
+```swift
+// Package.swift — Swift 5.9 / 5.10 tools:
+.target(
+    name: "MyTarget",
+    swiftSettings: [
+        .enableExperimentalFeature("StrictConcurrency")
+    ]
+)
+```
+
+```bash
+# or from the command line:
+swift build -Xswiftc -strict-concurrency=complete
+```
+
+With Swift 6.0+ tools targeting a pre-Swift-6 language mode, use
+`.enableUpcomingFeature("StrictConcurrency")` instead. Either way, you fix the warnings on
+your own schedule, then adopt the Swift 6 language mode for full enforcement.
+
+<Callout type="rn">
+
+JS gives you concurrency safety by *design* — one thread, no shared-memory races, ever.
+Swift gives you real parallelism and asks the compiler to prove the same safety. The
+mental shift: in RN you reason about races as basically impossible; in Swift 6 you reason
+about *isolation* — which actor or thread owns each piece of state — and the compiler
+holds you to it before the app ever runs.
+
+</Callout>
+
+<Callout type="tip">
+
+If you're starting a new app today, turn strict concurrency on from day one. Retrofitting
+isolation onto a large codebase later is far more painful than building with it from the
+start — the warnings guide your architecture toward clear ownership.
+
+</Callout>

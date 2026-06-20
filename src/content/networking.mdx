@@ -1,0 +1,463 @@
+---
+title: "Networking"
+description: "Calling HTTP APIs with URLSession + async/await and decoding JSON into typed models with Codable."
+eyebrow: "Data & Networking"
+---
+
+Networking on Apple platforms is `URLSession` plus `async`/`await`, and JSON handling is
+`Codable` — a single protocol that gives you typed encode and decode for free. The mental model
+is close to `fetch`, but with one big difference: you never hand back an untyped object. You
+decode straight into a `struct`, and a mismatch is a thrown error, not a silent `undefined`.
+
+## A basic GET with async/await
+
+`URLSession.shared.data(from:)` is the one-liner. It suspends until the response arrives and
+returns a tuple of `(Data, URLResponse)` — the raw bytes and the response metadata.
+
+```swift
+let url = URL(string: "https://api.example.com/posts")!
+let (data, response) = try await URLSession.shared.data(from: url)
+```
+
+`URL(string:)` returns an optional (the string could be malformed), which is why you see the
+`!` on hardcoded URLs. For user-supplied strings, unwrap it safely instead of force-unwrapping —
+see [Optionals](/optionals).
+
+<Callout type="rn">
+
+In React you do two awaits — fetch, then parse:
+
+```jsx
+const res = await fetch("https://api.example.com/posts")
+const data = await res.json()
+```
+
+In Swift, `data(from:)` is the `fetch` step: it gives you `Data` (raw bytes) plus the response.
+Decoding is a separate, *typed* step you do next. `try await` is `await` on something that can
+throw — the `try` makes the failure explicit at the call site.
+
+</Callout>
+
+## Building a URLRequest
+
+`data(from:)` is GET-only. For anything else — a custom method, headers, or a body — build a
+`URLRequest` and pass it to `data(for:)`.
+
+```swift
+var request = URLRequest(url: url)
+request.httpMethod = "POST"
+request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+request.httpBody = Data(/* serialized JSON */)
+request.timeoutInterval = 30
+
+let (data, response) = try await URLSession.shared.data(for: request)
+```
+
+A few notes on the API surface:
+
+- `httpMethod` is a plain `String` — `"GET"`, `"POST"`, `"PATCH"`, `"DELETE"`.
+- `setValue(_:forHTTPHeaderField:)` **replaces** any existing value for that header. Use
+  `addValue(_:forHTTPHeaderField:)` only when a header legitimately repeats.
+- `httpBody` is `Data?`. You'll almost always fill it with `JSONEncoder` output (below).
+
+<Callout type="rn">
+
+`URLRequest` is the options object you pass to `fetch` as the second argument:
+
+```jsx
+fetch(url, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+  body: JSON.stringify(payload),
+})
+```
+
+`request.setValue(_:forHTTPHeaderField:)` is one entry in that `headers` map; `request.httpBody`
+is the `body`.
+
+</Callout>
+
+## Checking the response
+
+`URLSession` does **not** throw on a 404 or 500 — those are perfectly valid HTTP responses, so
+they come back normally. You only get a thrown error for transport failures (no connectivity,
+timeout, cancellation). To treat a bad status code as an error, inspect the response yourself.
+
+`URLResponse` is the generic base type; cast it to `HTTPURLResponse` to read `statusCode`.
+
+```swift
+let (data, response) = try await URLSession.shared.data(from: url)
+
+guard let http = response as? HTTPURLResponse else {
+    throw APIError.invalidResponse
+}
+guard (200..<300).contains(http.statusCode) else {
+    throw APIError.badStatus(http.statusCode)
+}
+// only reach here on a 2xx — `data` is safe to decode
+```
+
+Define a small error enum so callers can branch on the failure mode:
+
+```swift
+enum APIError: Error {
+    case invalidResponse
+    case badStatus(Int)
+    case decoding(Error)
+}
+```
+
+<Callout type="warn" title="A 404 is not an error here">
+This is the biggest surprise coming from `fetch` — and `fetch` shares the exact same trap:
+neither rejects on a non-2xx status. In RN you check `res.ok`; in Swift you cast to
+`HTTPURLResponse` and validate `statusCode` yourself. Skip this and you'll happily try to decode
+an HTML error page as your model.
+</Callout>
+
+## Codable: typed JSON
+
+`Codable` is a type alias for `Decodable & Encodable`. Conform a `struct` to it and the compiler
+synthesizes both directions automatically — no manual mapping, no schema. Conform to just
+`Decodable` if you only ever read the type, or just `Encodable` if you only ever send it.
+
+```swift
+struct Post: Codable, Identifiable {
+    let id: Int
+    let title: String
+    let body: String
+}
+```
+
+You decode with `JSONDecoder` and encode with `JSONEncoder`:
+
+```swift
+let post  = try JSONDecoder().decode(Post.self, from: data)   // bytes  -> model
+let bytes = try JSONEncoder().encode(post)                    // model  -> bytes
+```
+
+<Callout type="rn">
+
+`Codable` is `JSON.parse` and `JSON.stringify` fused into one typed declaration:
+
+```jsx
+const post = JSON.parse(text)        // any — no shape, no guarantees
+```
+
+`JSONDecoder().decode(Post.self, from: data)` is `JSON.parse`, except it returns a real `Post`
+and *throws* if the payload doesn't match. The shape is checked for you at the boundary, so the
+rest of your code works with a guaranteed-valid model instead of an `any`.
+
+</Callout>
+
+### CodingKeys: mapping API field names
+
+When JSON keys don't match your Swift property names — the classic `snake_case` API versus
+`camelCase` Swift — declare a `CodingKeys` enum. List **every** property; remap only the ones
+that differ.
+
+```swift
+struct User: Codable {
+    let id: Int
+    let firstName: String
+    let avatarURL: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case firstName = "first_name"
+        case avatarURL = "avatar_url"
+    }
+}
+```
+
+If the whole payload is uniformly `snake_case`, skip `CodingKeys` entirely and flip one switch on
+the decoder — it converts keys for you:
+
+```swift
+let decoder = JSONDecoder()
+decoder.keyDecodingStrategy = .convertFromSnakeCase   // first_name -> firstName
+let user = try decoder.decode(User.self, from: data)
+```
+
+`JSONEncoder` has the mirror image, `keyEncodingStrategy = .convertToSnakeCase`, for sending data
+back out the same way.
+
+<Callout type="note">
+`.convertFromSnakeCase` and explicit `CodingKeys` can be combined, but the conversion runs
+*first* and `CodingKeys` matches against the already-converted key — so prefer one approach per
+type to avoid confusion. For a one-off odd key, `CodingKeys`; for a uniformly `snake_case` API,
+the strategy.
+</Callout>
+
+### Nested models
+
+Nesting is just composition: a property whose type is itself `Codable`. The decoder recurses
+automatically. Arrays of `Codable` are `Codable` too.
+
+```swift
+struct Author: Codable {
+    let id: Int
+    let name: String
+}
+
+struct Article: Codable, Identifiable {
+    let id: Int
+    let title: String
+    let author: Author       // nested object
+    let tags: [String]       // array of scalars
+    let comments: [Comment]  // array of nested objects
+}
+```
+
+### Dates
+
+JSON has no native date type, so you tell the decoder how to read the string. The common choice
+for modern APIs is ISO 8601:
+
+```swift
+let decoder = JSONDecoder()
+decoder.dateDecodingStrategy = .iso8601           // "2026-06-20T15:35:46Z"
+```
+
+Other built-in strategies cover the rest:
+
+| Strategy | Reads |
+| --- | --- |
+| `.iso8601` | `"2026-06-20T15:35:46Z"` |
+| `.secondsSince1970` | Unix epoch as a number |
+| `.millisecondsSince1970` | Unix epoch in milliseconds |
+| `.formatted(formatter)` | a custom `DateFormatter` pattern |
+| `.custom { decoder in … }` | anything else, decoded by hand |
+
+`JSONEncoder` has the matching `dateEncodingStrategy` so a round-trip stays symmetric.
+
+<Callout type="warn">
+The default `dateDecodingStrategy` is `.deferredToDate`, which expects a raw `Double` of seconds
+since 2001 — almost never what an API sends. If your dates fail to decode, this unset strategy is
+the usual culprit. Set it explicitly to match your backend.
+</Callout>
+
+## A complete typed GET
+
+Putting the pieces together: validate the status, configure the decoder, decode into a model.
+
+```swift
+struct Post: Codable, Identifiable {
+    let id: Int
+    let userId: Int
+    let title: String
+    let createdAt: Date
+}
+
+func fetchPosts() async throws -> [Post] {
+    let url = URL(string: "https://api.example.com/posts")!
+    let (data, response) = try await URLSession.shared.data(from: url)
+
+    guard let http = response as? HTTPURLResponse,
+          (200..<300).contains(http.statusCode) else {
+        throw APIError.invalidResponse
+    }
+
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase   // user_id -> userId
+    decoder.dateDecodingStrategy = .iso8601
+    return try decoder.decode([Post].self, from: data)
+}
+```
+
+Note the return type is `[Post]` — fully typed. `decode([Post].self, …)` decodes a top-level JSON
+array directly; no manual loop.
+
+<Callout type="rn">
+This whole function is `fetch -> res.ok check -> res.json()`, but the payload arrives as a
+`[Post]` you can index and `.map` with full autocomplete, instead of an `any[]` you cross your
+fingers over. A wrong field name is a thrown `DecodingError` at the boundary, not a `TypeError`
+three components deep.
+</Callout>
+
+## POST with a JSON body
+
+To send data, encode a `Codable` value into `httpBody` and set the `Content-Type`. The response
+typically returns the created resource, which you decode the same way as a GET.
+
+```swift
+struct NewPost: Encodable {
+    let title: String
+    let body: String
+}
+
+func createPost(_ newPost: NewPost) async throws -> Post {
+    let url = URL(string: "https://api.example.com/posts")!
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONEncoder().encode(newPost)
+
+    let (data, response) = try await URLSession.shared.data(for: request)
+
+    guard let http = response as? HTTPURLResponse,
+          (200..<300).contains(http.statusCode) else {
+        throw APIError.invalidResponse
+    }
+    return try JSONDecoder().decode(Post.self, from: data)
+}
+```
+
+<Callout type="rn">
+
+`JSONEncoder().encode(newPost)` is `JSON.stringify(newPost)` — except it's typed, so you can't
+accidentally serialize a value the API doesn't expect. Note the request type (`NewPost`) and the
+response type (`Post`) are different models; modeling them separately is normal and keeps each
+shape honest, unlike passing one loose object both ways.
+
+</Callout>
+
+## A reusable APIClient
+
+Once you have more than one endpoint, stop repeating the validate-and-decode dance. A small
+generic client centralizes it. `func get<T: Decodable>(_:) async throws -> T` infers the model
+from the call site, so each endpoint is a one-liner.
+
+```swift
+struct APIClient {
+    var baseURL: URL
+    var session: URLSession = .shared
+
+    private var decoder: JSONDecoder {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }
+
+    func get<T: Decodable>(_ path: String) async throws -> T {
+        let url = baseURL.appending(path: path)
+        let (data, response) = try await session.data(from: url)
+        try validate(response)
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            throw APIError.decoding(error)
+        }
+    }
+
+    func post<Body: Encodable, T: Decodable>(_ path: String, body: Body) async throws -> T {
+        let url = baseURL.appending(path: path)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let (data, response) = try await session.data(for: request)
+        try validate(response)
+        return try decoder.decode(T.self, from: data)
+    }
+
+    private func validate(_ response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.badStatus(http.statusCode)
+        }
+    }
+}
+```
+
+Calling it reads cleanly — the return type drives the generic, so the compiler knows what to
+decode:
+
+```swift
+let client = APIClient(baseURL: URL(string: "https://api.example.com")!)
+
+let posts: [Post] = try await client.get("/posts")
+let one: Post     = try await client.get("/posts/42")
+let created: Post = try await client.post("/posts", body: NewPost(title: "Hi", body: "…"))
+```
+
+<Callout type="rn">
+This is your `apiClient.ts` wrapper around `fetch` — the place you put base URL, default headers,
+and error handling once. The difference is the generic `<T: Decodable>`: the model type is
+inferred from the variable you assign to (`let posts: [Post]`), so there's no per-endpoint
+casting and no `as` typing of an untyped JSON blob.
+</Callout>
+
+## Cancellation
+
+Swift concurrency uses **cooperative cancellation** through `Task`. A `Task` is one unit of async
+work; cancel it and `URLSession` throws a cancellation error at the next suspension point, which
+propagates out of your `async` function automatically.
+
+```swift
+let task = Task {
+    let posts = try await fetchPosts()
+    updateUI(with: posts)
+}
+
+// later — user navigates away, types a new search term, etc.
+task.cancel()
+```
+
+In SwiftUI you rarely write this by hand. The `.task { }` view modifier creates a `Task` tied to
+the view's lifetime and **cancels it automatically** when the view disappears — so an in-flight
+request is torn down for free.
+
+```swift
+struct PostList: View {
+    @State private var posts: [Post] = []
+
+    var body: some View {
+        List(posts) { post in Text(post.title) }
+            .task {
+                posts = (try? await fetchPosts()) ?? []
+            }
+    }
+}
+```
+
+<Callout type="rn">
+`.task { }` is `useEffect(() => { … }, [])` with a mount-time async call — but it auto-cancels on
+unmount, no manual `AbortController` cleanup. Use `.task(id: query)` to re-run when a value
+changes, exactly like a dependency array. There's more on this in [Concurrency](/concurrency).
+</Callout>
+
+## Debugging
+
+Almost every early networking bug is a `Codable` mismatch between the JSON and your `struct`. Two
+moves find it fast.
+
+First, print the raw response **before** decoding — see exactly what the server sent:
+
+```swift
+let (data, response) = try await URLSession.shared.data(from: url)
+
+if let http = response as? HTTPURLResponse {
+    print("Status:", http.statusCode)
+}
+if let raw = String(data: data, encoding: .utf8) {
+    print("Raw JSON:\n", raw.prefix(1000))   // the real payload, next to your struct
+}
+```
+
+Second, catch `DecodingError` specifically — its cases name the exact field and problem (missing
+key, type mismatch, wrong path):
+
+```swift
+do {
+    let posts = try JSONDecoder().decode([Post].self, from: data)
+} catch let DecodingError.keyNotFound(key, context) {
+    print("Missing key '\(key.stringValue)' —", context.debugDescription)
+} catch let DecodingError.typeMismatch(type, context) {
+    print("Type mismatch for \(type) at", context.codingPath)
+} catch {
+    print("Other decode error:", error)
+}
+```
+
+<Callout type="tip">
+The number-one debugging move: print the raw response string before decoding. A `DecodingError`
+read next to the actual payload makes the mismatch obvious — usually a `snake_case` key you didn't
+map or a field that's `null` against a non-optional property. For production, prefer `Logger` from
+`import os` over `print`, and remember a non-2xx body is often an HTML or plain-text error page,
+not JSON. See [Error Handling](/error-handling) for structuring the throws.
+</Callout>

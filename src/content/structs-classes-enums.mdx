@@ -1,0 +1,570 @@
+---
+title: "Structs, Classes & Enums"
+description: "Swift's data modeling — value vs reference semantics, rich enums, and the rules that drive how SwiftUI works."
+eyebrow: "Swift Language"
+---
+
+Swift gives you three named types for modeling data: `struct`, `class`, and `enum`.
+The single most important idea on this page is that structs and enums are **value types**
+(copied on assignment) while classes are **reference types** (shared) — that distinction
+is exactly why SwiftUI prefers structs, and it has no direct JS equivalent.
+
+## Structs
+
+A struct bundles data and behavior. Think of it as a TypeScript `interface` and `class`
+fused into one — with value semantics (covered below). Structs are the default choice for
+modeling data in Swift.
+
+```swift
+struct Task {
+    var title: String
+    var isDone: Bool
+}
+
+let t = Task(title: "Buy milk", isDone: false)   // free memberwise init
+```
+
+You get an initializer for free: Swift synthesizes a **memberwise initializer** from the
+stored properties, in declaration order. No constructor boilerplate. Properties with a
+default value can be omitted at the call site:
+
+```swift
+struct Task {
+    var title: String
+    var isDone: Bool = false        // default
+}
+
+Task(title: "Buy milk")             // isDone defaults to false
+Task(title: "Walk dog", isDone: true)
+```
+
+<Callout type="rn">
+
+In JS you'd write a class with a constructor just to get this:
+
+```jsx
+class Task {
+  constructor(title, isDone = false) {
+    this.title = title
+    this.isDone = isDone
+  }
+}
+```
+
+Swift hands you the equivalent of that constructor for free — labeled, type-checked, and
+ordered to match your stored properties.
+
+</Callout>
+
+### Methods & `mutating`
+
+Methods live inside the type. A method that changes the struct's **own** stored properties
+must be marked `mutating` — because the struct is a value, the compiler needs your explicit
+permission to mutate it in place:
+
+```swift
+struct Task {
+    var title: String
+    var isDone: Bool = false
+
+    mutating func toggle() {
+        isDone.toggle()             // changes self → must be `mutating`
+    }
+
+    func describe() -> String {     // read-only → no `mutating`
+        "\(title) — \(isDone ? "done" : "todo")"
+    }
+}
+
+var t = Task(title: "Buy milk")
+t.toggle()                          // works because `t` is a `var`
+```
+
+A `mutating` method can only be called on a `var`. Call `toggle()` on a `let` and the
+compiler rejects it — the value is frozen.
+
+### Custom initializers
+
+Define `init` when the memberwise initializer isn't enough — for validation, derived
+values, or a friendlier API. The moment you add your own `init` to a struct, you keep the
+memberwise one too (structs are forgiving here; classes are not):
+
+```swift
+struct Temperature {
+    var celsius: Double
+
+    init(celsius: Double) {
+        self.celsius = celsius
+    }
+
+    init(fahrenheit: Double) {              // convenience entry point
+        self.celsius = (fahrenheit - 32) / 1.8
+    }
+}
+
+Temperature(celsius: 20)
+Temperature(fahrenheit: 68)                 // → celsius 20
+```
+
+<Callout type="note">
+Every stored property must hold a value by the time `init` finishes — there is no "partially
+constructed" object. The compiler enforces this, which is why Swift has no `undefined`.
+</Callout>
+
+## Classes
+
+**Classes are reference types** — they behave like JS objects. Several variables can point
+at the same instance, and inheritance and identity are class-only features.
+
+```swift
+class Counter {
+    var value: Int
+
+    init(value: Int = 0) {          // classes get NO automatic init — you write it
+        self.value = value
+    }
+}
+
+let x = Counter()
+let y = x                           // same instance, not a copy
+y.value = 5
+print(x.value)                      // 5 — both see it
+```
+
+Note that classes do **not** get a memberwise initializer; you must write `init` yourself
+(or give every stored property a default).
+
+<Callout type="note">
+`x` is a `let`, yet we still mutated `y.value`. For classes, `let` means "this reference
+can't be repointed," not "the object is frozen" — exactly like `const obj` in JS still
+allowing `obj.x = 5`. Class methods never need `mutating`.
+</Callout>
+
+### Inheritance, `override`, `final`
+
+Only classes support inheritance. Override a superclass method with the `override` keyword
+(it's required — typos won't silently shadow), and call up with `super`:
+
+```swift
+class Animal {
+    var name: String
+    init(name: String) { self.name = name }
+    func speak() -> String { "..." }
+}
+
+class Dog: Animal {
+    override func speak() -> String { "Woof" }
+}
+
+final class Cat: Animal {           // `final` → cannot be subclassed
+    override func speak() -> String {
+        super.speak() + " Meow"     // call the parent implementation
+    }
+}
+```
+
+Mark a class (or a single method/property) `final` to forbid further subclassing/overriding.
+Beyond intent, `final` lets the compiler skip dynamic dispatch — a real performance win in
+hot paths.
+
+### `required` and designated vs convenience init
+
+A `required` initializer must be implemented by every subclass. A `convenience` initializer
+must funnel through a designated one with `self.init(...)`:
+
+```swift
+class View {
+    var tag: Int
+    required init(tag: Int) {       // every subclass must provide this
+        self.tag = tag
+    }
+    convenience init() {            // delegates to the required init
+        self.init(tag: 0)
+    }
+}
+```
+
+### `deinit` and identity `===`
+
+A class can define `deinit`, run automatically when the last reference is released (Swift
+uses ARC reference counting, not a tracing GC). Use `===` to test whether two references
+are the **same instance** — distinct from `==`, which compares values:
+
+```swift
+class Session {
+    let id: Int
+    init(id: Int) { self.id = id }
+    deinit { print("Session \(id) freed") }
+}
+
+let a = Session(id: 1)
+let b = a
+let c = Session(id: 1)
+
+print(a === b)      // true  — same instance
+print(a === c)      // false — different instances, same data
+```
+
+<Callout type="rn">
+
+`===` is **identity**, not JS strict-equals. In JS, `===` on objects already happens to
+mean "same reference" — Swift just splits the two ideas cleanly: `===` for identity, `==`
+for value equality (and only on classes, since structs/enums copy). `deinit` is roughly a
+class's destructor — there's nothing like it in GC'd JS.
+
+</Callout>
+
+## Value vs reference semantics
+
+This is the section that matters. **Structs (and enums) are copied on assignment; classes
+are shared.** Same code shape, opposite behavior — the only difference below is `struct`
+vs `class`:
+
+```swift
+struct PointValue { var x: Int }
+class  PointRef   { var x = 0 }
+
+// VALUE TYPE — copies
+var v1 = PointValue(x: 1)
+var v2 = v1                 // full COPY
+v2.x = 99
+print(v1.x, v2.x)           // 1 99  — v1 untouched
+
+// REFERENCE TYPE — shared
+let r1 = PointRef()
+let r2 = r1                 // same instance
+r2.x = 99
+print(r1.x, r2.x)           // 99 99 — both changed
+```
+
+Passing a value type into a function passes a copy; the callee can't mutate your original
+unless you opt in with `inout`. Passing a reference type passes the shared instance.
+
+<Callout type="rn">
+
+In JS, `b = a` for an object **always** shares — mutating one mutates both, which is the
+source of countless "why did my state change?" bugs. Swift's structs copy, so a function
+can't reach back and mutate data you handed it. This is the same discipline React asks of
+you when it says "don't mutate state" — except Swift enforces it at the language level
+instead of by convention.
+
+</Callout>
+
+### Why SwiftUI prefers structs
+
+SwiftUI views are structs, and so is most of the data they hold. Because a struct is a
+value, when state changes SwiftUI can cheaply compare the old copy against the new one to
+decide what to re-render — the same reason React wants immutable state for reliable diffing.
+Value semantics also make data thread-safe by default: a copy can't be mutated out from
+under you on another thread. You'll reach for a `class` mainly for shared, observable view
+models (see [State Management](/state)).
+
+## Choosing struct vs class
+
+Default to `struct`. Reach for `class` only when you genuinely need reference semantics.
+
+| Use a **struct** when…                       | Use a **class** when…                          |
+| -------------------------------------------- | ---------------------------------------------- |
+| Modeling data — the default choice           | You need shared, observed state (view models)  |
+| You want copy-on-assign safety               | You need object identity (`===`)               |
+| The data is naturally independent            | You need inheritance / polymorphism            |
+| No inheritance required                      | You need `deinit` / interop with reference APIs |
+| You want thread-safety for free              | A single instance must be seen by many owners  |
+
+<Callout type="tip">
+A practical rule: almost every model you write is a `struct`. The main class you write by
+hand is an `@Observable` view model that owns mutable, shared app state. When in doubt,
+start with `struct` and switch only when you hit a real need for sharing or identity.
+</Callout>
+
+## Properties
+
+Both structs and classes have **stored** and **computed** properties.
+
+### Computed properties (get / set)
+
+A computed property has no storage — it runs code on access. With only a getter you can
+drop the `get` keyword:
+
+```swift
+struct Rect {
+    var width: Double
+    var height: Double
+
+    var area: Double {                  // read-only computed
+        width * height
+    }
+
+    var aspect: Double {
+        get { width / height }
+        set { width = height * newValue }   // `newValue` is the assigned value
+    }
+}
+
+var r = Rect(width: 4, height: 2)
+r.area                                  // 8
+r.aspect = 2                            // setter runs → width becomes 4
+```
+
+<Callout type="rn">
+Computed `get`/`set` are exactly JS object getters and setters (`get area() { … }`). Use
+them for derived values you don't want to store and keep in sync by hand.
+</Callout>
+
+### `lazy` stored properties
+
+A `lazy` property defers its initializer until first access — useful for expensive setup
+you might not need. It can't be a `let` (it's assigned later), and accessing it counts as
+a mutation:
+
+```swift
+struct Importer {
+    lazy var data: [String] = expensiveLoad()   // runs on first read only
+}
+```
+
+### Property observers: `willSet` / `didSet`
+
+`willSet`/`didSet` fire around any change to a **stored** property. `willSet` exposes the
+incoming value as `newValue`; `didSet` exposes the prior value as `oldValue`:
+
+```swift
+class Player {
+    var score: Int = 0 {
+        willSet { print("about to set \(newValue)") }
+        didSet  { if score > oldValue { print("scored \(score - oldValue)!") } }
+    }
+}
+```
+
+<Callout type="warn">
+Observers run on assignment, **not** during the initial `init`, and never on computed
+properties (use the `set` block for those). They're the closest thing Swift has to a
+"reactive setter," but they're plain side-effects — not a substitute for SwiftUI's `@State`.
+</Callout>
+
+### `static` and `class` members
+
+`static` members belong to the type itself, not an instance — like JS `static`. On classes,
+`class` makes a type method/property that subclasses can `override`; `static` does not:
+
+```swift
+struct Config {
+    static let shared = Config()        // type-level singleton-ish value
+    static func reset() { /* … */ }
+}
+
+Config.shared
+Config.reset()                          // called on the type, not an instance
+
+class Theme {
+    static var name: String { "Base" }  // not overridable
+    class  var accent: String { "blue" } // overridable by subclasses
+}
+```
+
+## Enums
+
+A Swift `enum` is far more than a list of constants — it's a full value type with methods,
+computed properties, and (crucially) associated values.
+
+```swift
+enum Priority {
+    case low, medium, high
+}
+
+let p = Priority.high
+let p2: Priority = .high                // dot shorthand once the type is known
+
+switch p {                              // switch over an enum must be exhaustive
+case .low:    print("relax")
+case .medium: print("soon")
+case .high:   print("now!")
+}
+```
+
+### Raw values & `init?(rawValue:)`
+
+Back an enum with a raw type (`String`, `Int`, etc.) to map cases to fixed values. `Int`
+raw values auto-increment; `String` raw values default to the case name. Construct from a
+raw value with the **failable** `init?(rawValue:)`, which returns an optional:
+
+```swift
+enum Status: String {
+    case active                         // rawValue defaults to "active"
+    case archived = "archived_v2"       // override when you need to
+}
+
+Status.active.rawValue                  // "active"
+Status(rawValue: "active")              // Optional(.active)
+Status(rawValue: "nope")                // nil — unknown raw value
+```
+
+<Callout type="rn">
+Raw-valued enums are the safe version of a TS string enum. The win is `init?(rawValue:)`:
+decoding an unknown string from an API gives you a clean `nil` to handle instead of a typo
+silently slipping through. See [Optionals](/optionals) for unwrapping that result.
+</Callout>
+
+### Associated values (discriminated unions)
+
+Each case can carry **associated values** of any type — different payloads per case. This
+is Swift's discriminated union, and it's the idiomatic way to model state machines:
+
+```swift
+enum LoadState {
+    case idle
+    case loading
+    case loaded(tasks: [Task])
+    case failed(error: String)
+}
+
+func render(_ state: LoadState) {
+    switch state {
+    case .idle:               break
+    case .loading:            print("spinner")
+    case .loaded(let tasks):  print("\(tasks.count) tasks")   // pull the value out
+    case .failed(let error):  print("error: \(error)")
+    }
+}
+```
+
+<Callout type="rn">
+
+Associated values are exactly the tagged-union pattern you reach for in TypeScript:
+
+```jsx
+type LoadState =
+  | { status: 'loading' }
+  | { status: 'loaded', tasks: Task[] }
+  | { status: 'failed', error: string }
+```
+
+The difference: Swift makes the cases first-class and forces the `switch` to be exhaustive,
+so adding a new case is a compile error everywhere you forgot to handle it — not a runtime
+surprise.
+
+</Callout>
+
+### Methods and computed properties on enums
+
+Enums can carry behavior. Reference the current case via `self`:
+
+```swift
+enum Direction {
+    case north, south, east, west
+
+    var isVertical: Bool {              // computed property
+        self == .north || self == .south
+    }
+
+    func turnedAround() -> Direction {  // method
+        switch self {
+        case .north: .south
+        case .south: .north
+        case .east:  .west
+        case .west:  .east
+        }
+    }
+}
+```
+
+### `CaseIterable`
+
+Conform to `CaseIterable` and the compiler synthesizes `allCases` — every case, in order.
+Perfect for driving a SwiftUI `Picker` or `ForEach`:
+
+```swift
+enum Tab: CaseIterable {
+    case home, search, profile
+}
+
+Tab.allCases            // [.home, .search, .profile]
+Tab.allCases.count      // 3
+```
+
+### Pattern matching: `if case` and `switch`
+
+`switch` is the workhorse, but for a single case `if case` (and `guard case`) avoids a full
+switch and binds associated values inline:
+
+```swift
+let state = LoadState.failed(error: "timeout")
+
+if case .failed(let error) = state {
+    print("failed: \(error)")           // only runs for .failed
+}
+
+guard case .loaded(let tasks) = state else { return }
+```
+
+<Callout type="tip">
+Use `if case` / `guard case` when you care about exactly one case and want its payload;
+use `switch` when you must handle them all. The compiler's exhaustiveness check on `switch`
+is one of the best safety features in the language — lean on it.
+</Callout>
+
+### `indirect` recursive enums
+
+An enum case can't directly contain a value of its own type (that would be infinite size).
+Mark the case — or the whole enum — `indirect` to add a layer of indirection, enabling
+recursive structures like trees and expression grammars:
+
+```swift
+indirect enum Expr {
+    case value(Int)
+    case add(Expr, Expr)
+    case multiply(Expr, Expr)
+}
+
+func eval(_ e: Expr) -> Int {
+    switch e {
+    case .value(let n):       n
+    case .add(let l, let r):  eval(l) + eval(r)
+    case .multiply(let l, let r): eval(l) * eval(r)
+    }
+}
+
+eval(.add(.value(2), .multiply(.value(3), .value(4))))   // 14
+```
+
+## Equatable & Hashable
+
+To compare instances with `==` or store them in a `Set` / use them as `Dictionary` keys,
+conform to `Equatable` / `Hashable`. For structs and enums whose members are already
+`Equatable`/`Hashable`, the compiler **synthesizes** the conformance — just declare it:
+
+```swift
+struct Coord: Hashable {                // == and hashing both synthesized
+    var x: Int
+    var y: Int
+}
+
+Coord(x: 1, y: 2) == Coord(x: 1, y: 2)  // true
+Set([Coord(x: 0, y: 0)])                // works as a Set element
+
+enum Priority: Hashable { case low, medium, high }   // enums too
+```
+
+When you need custom logic (e.g. compare by `id` only), implement `static func ==` and
+`hash(into:)` yourself:
+
+```swift
+struct User: Hashable {
+    let id: Int
+    var name: String
+
+    static func == (lhs: User, rhs: User) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+```
+
+<Callout type="rn">
+`Equatable` lets `==` mean structural equality instead of JS's reference-only `===` on
+objects — no more `JSON.stringify(a) === JSON.stringify(b)` hacks. `Identifiable` (an `id`
+property) is the related protocol SwiftUI's `ForEach` uses to track list rows.
+</Callout>
+
+Conformances like these are added via protocols and extensions — see
+[Protocols & Extensions](/protocols-extensions) for the full mechanism, including conforming
+existing types after the fact.

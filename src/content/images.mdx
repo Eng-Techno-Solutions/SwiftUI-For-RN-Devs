@@ -1,0 +1,413 @@
+---
+title: "Images & Media"
+description: "Asset-catalog images, sizing and masking, SF Symbols, AsyncImage for the network, and a touch of video."
+eyebrow: "SwiftUI"
+---
+
+`Image` is SwiftUI's view for static pictures — bundled assets, vector icons, or
+decoded pixel data. It is a *view*, not a data type, so you compose it with modifiers
+the same way you style anything else. The one rule that trips up every newcomer:
+an `Image` ignores `.frame()` until you make it `.resizable()`. This page covers
+local assets, sizing and masking, the SF Symbols icon system, loading from the
+network with `AsyncImage`, decoding raw `Data`, and a brief look at video.
+
+## Images from the asset catalog
+
+Drag an image into `Assets.xcassets`, give it a name, then reference that name:
+
+```swift
+Image("avatar")          // looks up "avatar" in the asset catalog
+```
+
+The asset catalog is where you also drop `@2x` / `@3x` resolutions and light/dark
+variants — Xcode picks the right one at runtime based on the device and appearance.
+By default the image renders at its **native pixel size** and is *not* scalable.
+
+<Callout type="rn">
+
+In React Native a bundled image is:
+
+```jsx
+<Image source={require('./avatar.png')} />
+```
+
+`Image("avatar")` is the SwiftUI equivalent of `require()` — both bundle the file
+into the app at build time. The difference: the asset catalog also holds the `@2x`/`@3x`
+density variants and dark-mode alternates for you, instead of the `avatar@2x.png`
+filename convention.
+
+</Callout>
+
+## .resizable() — why it comes first
+
+A plain `Image` from the catalog has a fixed intrinsic size and **ignores `.frame()`**.
+Until you call `.resizable()`, sizing modifiers do nothing — this is the number-one
+"why is my image gigantic" mistake.
+
+```swift
+Image("avatar")
+    .resizable()              // REQUIRED first — makes the image stretchable
+    .frame(width: 80, height: 80)
+```
+
+`.resizable()` alone stretches the image to fill the frame, **distorting** the aspect
+ratio. You almost always pair it with a content mode so the proportions are preserved.
+
+<Callout type="warn" title="Order matters">
+
+`.resizable()` returns a new resizable `Image`, so it must come **before** `.frame()`,
+`.scaledToFit()`, or `.aspectRatio(...)`. Putting `.frame()` first on a non-resizable
+image leaves the image at its native size, just centered in a box you can't see.
+
+</Callout>
+
+### Content mode: fit vs fill
+
+Two convenience modifiers wrap the common cases. Both preserve the aspect ratio:
+
+```swift
+Image("avatar")
+    .resizable()
+    .scaledToFit()            // fit entirely inside the frame (letterboxes)
+    .frame(width: 200, height: 120)
+
+Image("avatar")
+    .resizable()
+    .scaledToFill()           // fill the frame, cropping overflow
+    .frame(width: 200, height: 120)
+    .clipped()                // hide the parts that spill outside
+```
+
+`.scaledToFit()` and `.scaledToFill()` are shorthand for
+`.aspectRatio(contentMode: .fit)` and `.aspectRatio(contentMode: .fill)`. Use the
+longer form when you also want to pin a specific ratio:
+
+```swift
+Image("avatar")
+    .resizable()
+    .aspectRatio(16 / 9, contentMode: .fit)   // force a 16:9 box, fit inside
+```
+
+<Callout type="rn">
+
+This is the `resizeMode` prop. The mapping is direct:
+
+| React Native            | SwiftUI                              |
+| ----------------------- | ------------------------------------ |
+| `resizeMode="contain"`  | `.scaledToFit()` / `.fit`            |
+| `resizeMode="cover"`    | `.scaledToFill()` + `.clipped()`     |
+| `resizeMode="stretch"`  | `.resizable()` with no content mode  |
+
+The big catch: RN's `<Image>` resizes by default, SwiftUI's does **not** until
+`.resizable()`.
+
+</Callout>
+
+## Sizing, clipping & masking
+
+`.frame()` sets the box; `.clipped()` trims anything that overflows it; `.clipShape()`
+masks the image to a shape. These compose to build the avatar and thumbnail patterns
+you reach for constantly:
+
+```swift
+// Circular avatar
+Image("avatar")
+    .resizable()
+    .scaledToFill()
+    .frame(width: 80, height: 80)
+    .clipShape(Circle())                                  // mask to a circle
+    .overlay(Circle().stroke(.white, lineWidth: 2))       // ring on top
+
+// Rounded thumbnail
+Image("cover")
+    .resizable()
+    .scaledToFill()
+    .frame(width: 120, height: 80)
+    .clipShape(.rect(cornerRadius: 12))                   // iOS 16+ shorthand
+```
+
+<Callout type="note">
+
+`.clipShape()` masks the view to *any* `Shape` — `Circle()`, `Capsule()`,
+`Ellipse()`, or `RoundedRectangle`. On iOS 16+ you can use the lightweight factory
+forms `.circle` and `.rect(cornerRadius:)`. `.clipped()` (no shape) is just a
+rectangular clip to the frame bounds — pair it with `.scaledToFill()` so the
+overflow doesn't paint over neighboring views.
+
+</Callout>
+
+## SF Symbols
+
+SF Symbols is Apple's built-in vector icon library — thousands of icons, weighted and
+sized to match the system font, with no asset imports. Load one by name with
+`Image(systemName:)`. Browse and copy names from the free **SF Symbols** app.
+
+```swift
+Image(systemName: "heart.fill")
+Image(systemName: "person.circle")
+Image(systemName: "trash")
+```
+
+Because symbols behave like text glyphs, they take **text** modifiers, not image
+sizing. Scale them with `.font` or `.imageScale`, and color them with `.foregroundStyle`:
+
+```swift
+Image(systemName: "bolt.fill")
+    .font(.largeTitle)               // symbols scale with the font
+    .foregroundStyle(.yellow)
+
+Image(systemName: "swift")
+    .imageScale(.large)              // .small / .medium / .large, relative to context
+    .foregroundStyle(.orange)
+```
+
+<Callout type="rn">
+
+SF Symbols replaces shipping a PNG/SVG icon set or pulling in a font-icon package
+like `react-native-vector-icons`. There's no install and no bundle weight — the icons
+live in the OS. `Image(systemName: "heart.fill")` is roughly
+`<Icon name="heart" />`, except it inherits the surrounding text's size and weight
+automatically.
+
+</Callout>
+
+### Rendering modes & color
+
+`.symbolRenderingMode(_:)` controls how a multi-layer symbol is colored. Combine it
+with `.foregroundStyle`, which accepts up to three styles for the symbol's layers:
+
+```swift
+// Monochrome (default) — one tint
+Image(systemName: "cloud.rain.fill")
+    .foregroundStyle(.blue)
+
+// Hierarchical — one color, layers at different opacities for depth
+Image(systemName: "cloud.rain.fill")
+    .symbolRenderingMode(.hierarchical)
+    .foregroundStyle(.blue)
+
+// Palette — explicit color per layer
+Image(systemName: "person.crop.circle.badge.plus")
+    .symbolRenderingMode(.palette)
+    .foregroundStyle(.white, .green)
+
+// Multicolor — use the symbol's own built-in colors
+Image(systemName: "thermometer.sun.fill")
+    .symbolRenderingMode(.multicolor)
+```
+
+<Callout type="tip">
+
+`.hierarchical` is the easy win for most multi-layer symbols: pass one color and the
+symbol fades its secondary layers automatically, giving instant depth without picking
+each tint by hand.
+
+</Callout>
+
+### Symbol animations (iOS 17+)
+
+`.symbolEffect(_:)` animates a symbol — bounce, pulse, variable color, and more.
+Trigger it on a state change with the `value:` form, or run it continuously:
+
+```swift
+// Bounce every time `likes` changes
+Image(systemName: "heart.fill")
+    .symbolEffect(.bounce, value: likes)
+
+// Continuous attention pulse
+Image(systemName: "bell.fill")
+    .symbolEffect(.pulse)
+```
+
+<Callout type="rn">
+
+This is the kind of micro-interaction you'd hand-build with `Animated` or Reanimated
+in React Native — a like-button bounce, a loading pulse. SwiftUI ships them as
+one-line, symbol-aware effects.
+
+</Callout>
+
+## Label — icon + text
+
+`Label` pairs a symbol with text in the system-standard layout. It's the right tool
+for list rows, buttons, and toolbar items — the icon and text align and scale together,
+and the OS can adapt the presentation per context (e.g. icon-only in a tight toolbar).
+
+```swift
+Label("Favorites", systemImage: "star.fill")
+
+Button {
+    delete()
+} label: {
+    Label("Delete", systemImage: "trash")
+}
+
+// Custom content when the convenience init isn't enough
+Label {
+    Text("Battery")
+} icon: {
+    Image(systemName: "battery.100")
+        .foregroundStyle(.green)
+}
+```
+
+<Callout type="note">
+
+Prefer `Label("Favorites", systemImage: "star.fill")` over hand-rolling an
+`HStack { Image(...); Text(...) }`. `Label` gets the spacing, baseline alignment, and
+Dynamic Type behavior right for free, and respects `.labelStyle(.iconOnly)` /
+`.titleOnly` when you need to strip one side.
+
+</Callout>
+
+## AsyncImage — load from a URL
+
+`AsyncImage` fetches and displays a remote image. The simplest form takes a URL and
+shows nothing until the image arrives:
+
+```swift
+AsyncImage(url: URL(string: "https://example.com/photo.jpg"))
+```
+
+The result of the simple init is **not** resizable, so for real layouts use the
+content-closure form, which hands you the loaded `image` to style, plus a `placeholder`
+to show while loading:
+
+```swift
+AsyncImage(url: URL(string: photo.imageURL)) { image in
+    image
+        .resizable()
+        .scaledToFill()
+} placeholder: {
+    ProgressView()                          // spinner while loading
+}
+.frame(width: 120, height: 120)
+.clipShape(.rect(cornerRadius: 8))
+```
+
+<Callout type="rn">
+
+`AsyncImage` is `<Image source={{ uri: photo.imageURL }} />` — it fetches a remote
+image and renders it, with a placeholder while it loads. One difference worth
+planning for: RN's `<Image>` caches remote images across sessions; `AsyncImage` does
+**not** persist a disk cache, so heavy image apps still pull in something like Nuke
+or Kingfisher.
+
+</Callout>
+
+### The phase closure — handle failures
+
+For full control — including a failure fallback — use the single-closure form. SwiftUI
+calls it with an `AsyncImagePhase`, an enum with associated values. The `switch` is
+exhaustive, so the compiler forces you to handle loading, success, and failure:
+
+```swift
+AsyncImage(url: URL(string: photo.imageURL)) { phase in
+    switch phase {
+    case .empty:
+        ProgressView()                               // still loading
+    case .success(let image):
+        image
+            .resizable()
+            .scaledToFill()
+    case .failure:
+        Image(systemName: "photo")                   // fallback on error
+            .foregroundStyle(.secondary)
+    @unknown default:
+        EmptyView()
+    }
+}
+.frame(width: 120, height: 120)
+.clipped()
+```
+
+<Callout type="rn">
+
+The phase enum is like switching over a fetch state machine — `idle` / `loading` /
+`success` / `error` — except SwiftUI drives the transitions for you and the compiler
+won't let you forget the `error` branch. No `useState` for loading flags, no manual
+`onLoad`/`onError` handlers.
+
+</Callout>
+
+## Loading from raw Data
+
+When you already hold image bytes — downloaded yourself, read from a database, or
+returned by an API — decode them into a `UIImage`, then wrap it with `Image(uiImage:)`.
+`UIImage(data:)` is **failable**, so unwrap the optional:
+
+```swift
+import UIKit
+
+func makeImage(from data: Data) -> Image {
+    if let uiImage = UIImage(data: data) {
+        return Image(uiImage: uiImage)
+    }
+    return Image(systemName: "photo")        // decode failed — fallback
+}
+
+// In a view, with bytes held in @State
+if let data, let uiImage = UIImage(data: data) {
+    Image(uiImage: uiImage)
+        .resizable()
+        .scaledToFit()
+}
+```
+
+<Callout type="note">
+
+`Image(uiImage:)` bridges from UIKit's `UIImage` (the AppKit equivalent on macOS is
+`Image(nsImage:)`). Reach for it whenever the bytes don't come from the asset catalog
+or a URL — e.g. an image picker result, a base64 payload, or a `Data` blob from
+[persistence](/persistence). Decoding large images can be expensive; do it off the
+main thread for big payloads (see [Concurrency](/concurrency)).
+
+</Callout>
+
+## A touch of video
+
+For video, SwiftUI offers `VideoPlayer` from the **AVKit** framework. Hand it an
+`AVPlayer` and it renders the video with system playback controls:
+
+```swift
+import SwiftUI
+import AVKit
+
+struct PlayerView: View {
+    let player = AVPlayer(url: URL(string: "https://example.com/clip.mp4")!)
+
+    var body: some View {
+        VideoPlayer(player: player)
+            .frame(height: 240)
+            .onAppear { player.play() }
+    }
+}
+```
+
+<Callout type="rn">
+
+`VideoPlayer` is the role `react-native-video` (or `expo-av`) plays in RN — a native
+player view with built-in transport controls. You drive it with an `AVPlayer`
+instance instead of a `source` prop, and call `.play()` / `.pause()` on that player
+rather than passing a `paused` boolean.
+
+</Callout>
+
+## Which one do I reach for?
+
+| Source                        | Use                                    |
+| ----------------------------- | -------------------------------------- |
+| Bundled asset                 | `Image("name")` + `.resizable()`       |
+| System icon                   | `Image(systemName: "name")`            |
+| Icon + text together          | `Label("Text", systemImage: "name")`   |
+| Remote URL                    | `AsyncImage(url:)`                      |
+| Raw `Data` / picker result    | `UIImage(data:)` → `Image(uiImage:)`   |
+| Video                         | `VideoPlayer(player:)` (AVKit)         |
+
+<Callout type="warn">
+
+Forget `.resizable()` exactly once and you'll never forget it again. If a bundled or
+async image renders at the wrong (usually huge) size and `.frame()` seems ignored,
+that missing `.resizable()` is almost always the cause.
+
+</Callout>

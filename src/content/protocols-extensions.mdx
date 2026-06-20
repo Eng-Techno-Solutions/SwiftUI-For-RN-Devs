@@ -1,0 +1,331 @@
+---
+title: "Protocols & Extensions"
+description: "Swift's interfaces, default implementations, and the ability to bolt behavior onto any existing type — including the standard library."
+eyebrow: "Swift Language"
+---
+
+Protocols are Swift's contracts — close cousins of TypeScript `interface`s, but far more central to how Swift code is structured. Extensions let you add methods, computed properties, and even protocol conformance to types you didn't write. Together they replace most of the inheritance you'd reach for in JS, and they're the backbone of "protocol-oriented programming."
+
+## Defining a protocol
+
+A protocol declares *requirements* — properties and methods a conforming type must provide — without any implementation. It's a pure contract:
+
+```swift
+protocol Describable {
+    var summary: String { get }        // read-only property requirement
+    var title: String { get set }      // must be gettable AND settable
+    func describe() -> String          // method requirement
+}
+```
+
+Property requirements always specify `{ get }` or `{ get set }`. `{ get }` means the conformer must at least expose a readable value — it's free to back it with a stored `var`, a `let`, or a computed property. `{ get set }` forbids backing it with a constant.
+
+<Callout type="rn">
+
+A protocol is a TypeScript `interface`. These two are nearly the same idea:
+
+```ts
+interface Describable {
+  readonly summary: string   // like `{ get }`
+  title: string              // like `{ get set }`
+  describe(): string
+}
+```
+
+The big shift: in TS you mostly type-annotate objects. In Swift, protocols drive *how you decompose a system* — you build behavior up from many small protocols rather than down from a base class.
+
+</Callout>
+
+### mutating requirements
+
+For value types (`struct`, `enum`), any method that modifies `self` must be marked `mutating` — and if the protocol promises such a method, the requirement carries the keyword too:
+
+```swift
+protocol Resettable {
+    mutating func reset()
+}
+
+struct Counter: Resettable {
+    var value = 0
+    mutating func reset() { value = 0 }   // must repeat `mutating`
+}
+```
+
+A `class` conforming to `Resettable` omits `mutating` — reference types mutate freely, so the keyword isn't needed (or allowed) there.
+
+<Callout type="note">
+
+`mutating` exists because structs are value types. Without it, a method can't reassign `self` or its stored properties. This has no JS analog — JS objects are always mutable references. See [Structs, Classes & Enums](/structs-classes-enums) for the value-vs-reference split.
+
+</Callout>
+
+### Static and initializer requirements
+
+Protocols can require type-level members and initializers. Use `static` (and `static func`) for requirements that live on the type, not the instance:
+
+```swift
+protocol Identifiable2 {
+    static var typeName: String { get }
+    static func make() -> Self          // `Self` = the conforming type
+    init(rawValue: Int)                 // required initializer
+}
+
+struct Widget: Identifiable2 {
+    static var typeName: String { "Widget" }
+    static func make() -> Widget { Widget(rawValue: 0) }
+    init(rawValue: Int) { /* ... */ }
+}
+```
+
+`Self` (capital S) inside a protocol means "whatever concrete type ends up conforming." It's how `static func make()` can promise to return the conformer's own type.
+
+## Conforming a type to a protocol
+
+Conformance is declared after a colon, exactly like subclassing — but a type can conform to *many* protocols (and a class can subclass one parent *and* conform to protocols, parent listed first):
+
+```swift
+struct Task: Describable {
+    var title: String
+    var summary: String { "Task: \(title)" }   // computed satisfies `{ get }`
+    func describe() -> String { summary }
+}
+
+let t = Task(title: "Ship release")
+t.describe()   // "Task: Ship release"
+```
+
+The compiler checks every requirement is met; a missing or mis-typed member is a compile error, not a runtime surprise.
+
+<Callout type="rn">
+
+`struct Task: Describable` is `class Task implements Describable`. But unlike `implements`, conformance composes without limit — `struct Task: Describable, Codable, Equatable` is normal and idiomatic, where multiple `implements` in TS is rarer and class multiple-inheritance is impossible.
+
+</Callout>
+
+## Protocol as a type (existentials)
+
+A protocol can be used as a type itself — a box that holds *any* value conforming to it. Since Swift 5.7 you spell this with the `any` keyword to make the cost explicit:
+
+```swift
+let items: [any Describable] = [Task(title: "A"), Note(title: "B")]
+for item in items {
+    print(item.describe())   // dynamic dispatch through the box
+}
+
+func render(_ thing: any Describable) { print(thing.summary) }
+```
+
+`any Describable` is an *existential*: a runtime container that erases the concrete type. It's flexible (a heterogeneous array of different conformers) but has indirection cost. The alternative, `some Describable`, is an *opaque type* — one fixed underlying type the compiler knows, with no boxing.
+
+<Callout type="tip">
+
+Rule of thumb: reach for `some` when there's a single concrete type per call (cheaper, monomorphized); reach for `any` only when you genuinely need to mix different conforming types at runtime. The full `some` vs `any` story — and why SwiftUI's `body` returns `some View` — lives in [Generics](/generics).
+
+</Callout>
+
+## Default implementations
+
+A protocol declares requirements; a *protocol extension* can supply default behavior for them. This is where protocols stop being just contracts and start sharing real code:
+
+```swift
+extension Describable {
+    func describe() -> String { summary }   // default for ALL conformers
+}
+
+struct Note: Describable {
+    var title: String
+    var summary: String { "Note: \(title)" }
+    // no describe() needed — inherits the default
+}
+```
+
+Every `Describable` now gets `describe()` for free; a conformer only writes its own version to override. You can also add *new* members in a protocol extension that aren't requirements at all — convenience helpers built on top of the requirements:
+
+```swift
+extension Describable {
+    var shortSummary: String { String(summary.prefix(20)) }
+}
+```
+
+<Callout type="warn" title="Static vs dynamic dispatch">
+
+A subtle trap: methods that are *requirements* dispatch dynamically (the conformer's override always wins). Methods added *only* in the extension — not listed in the protocol body — dispatch *statically* based on the variable's declared type. If you call such a method through `any Describable`, you get the extension's version even when the concrete type "overrode" it. Declare it in the protocol if you need polymorphic behavior.
+
+</Callout>
+
+## Protocol-oriented programming
+
+Instead of a deep class hierarchy, Swift favors composing behavior from several small, focused protocols, each with default implementations. The standard library is built this way — `Collection` refines `Sequence`, and you get dozens of methods (`map`, `filter`, `first`) for free once you satisfy a handful of requirements.
+
+```swift
+protocol Named {
+    var name: String { get }
+}
+
+protocol Greetable: Named {           // protocols can inherit protocols
+    func greeting() -> String
+}
+
+extension Greetable {
+    func greeting() -> String { "Hello, \(name)!" }   // default behavior
+}
+
+struct Person: Greetable {
+    let name: String
+    // gets greeting() automatically
+}
+
+Person(name: "Ada").greeting()   // "Hello, Ada!"
+```
+
+<Callout type="rn">
+
+This is mixin composition. The closest JS pattern is `Object.assign(Class.prototype, mixin)` or a higher-order "withGreeting(Base)" function — bolting reusable behavior onto a type. Swift does it with type safety, no runtime patching, and the compiler enforcing that requirements are met. Think "behavior from many small interfaces" instead of "one big base class."
+
+</Callout>
+
+## Extensions
+
+An extension adds functionality to an existing type — your own, Apple's, or the standard library's. The most common use is convenience computed properties and methods:
+
+```swift
+extension String {
+    var isBlank: Bool {
+        trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    func truncated(to limit: Int) -> String {
+        count <= limit ? self : String(prefix(limit)) + "…"
+    }
+}
+
+"  ".isBlank              // true
+"hello world".truncated(to: 5)   // "hello…"
+```
+
+You can extend stdlib value types just as freely:
+
+```swift
+extension Int {
+    var isEven: Bool { self % 2 == 0 }
+    func times(_ body: () -> Void) {
+        for _ in 0..<self { body() }
+    }
+}
+
+4.isEven        // true
+3.times { print("hi") }   // prints "hi" three times
+```
+
+<Callout type="rn">
+
+Extensions are like augmenting a prototype — `String.prototype.isBlank = ...` — but type-safe, namespaced, and with zero monkey-patching risk. They're idiomatic and everywhere in Swift: used to organize a type's code into logical chunks, add protocol conformances, and tack on convenience helpers.
+
+</Callout>
+
+### Adding conformance in an extension
+
+A clean idiom: declare conformance in a dedicated extension. This keeps the type definition minimal and groups everything a protocol needs in one place:
+
+```swift
+struct Point {
+    var x: Int
+    var y: Int
+}
+
+extension Point: Equatable {
+    static func == (lhs: Point, rhs: Point) -> Bool {
+        lhs.x == rhs.x && lhs.y == rhs.y
+    }
+}
+
+extension Point: CustomStringConvertible {
+    var description: String { "(\(x), \(y))" }
+}
+```
+
+You can also retroactively conform a *stdlib* type to *your* protocol — e.g. `extension Int: Describable { ... }` — something inheritance could never do.
+
+<Callout type="warn" title="No stored properties in extensions">
+
+Extensions **cannot add stored properties**. They add computed properties, methods, initializers, nested types, and conformances — but never new storage. The reason is layout: a stored property would change the type's memory footprint, and an extension may live in a different module than the type. If you need to associate extra state, store it on the original type or wrap the value in your own struct.
+
+</Callout>
+
+## Protocol composition
+
+Need a value that satisfies *several* protocols at once? Compose them inline with `&` — no named umbrella protocol required:
+
+```swift
+func describeAndCompare(_ value: any Describable & Equatable) {
+    print(value.summary)
+}
+
+typealias Persistable = Codable & Identifiable   // name a combo if reused
+```
+
+`Describable & Equatable` reads "any type that is both `Describable` and `Equatable`." It works as a generic constraint, an existential, or behind a `typealias`.
+
+<Callout type="rn">
+
+`A & B` is TypeScript's intersection type — literally the same operator and meaning: a value that satisfies both contracts at once.
+
+</Callout>
+
+## Common standard-library protocols
+
+A handful of protocols show up constantly. For most of them the compiler *synthesizes* the conformance automatically when all stored properties already conform — you write `: Equatable` and the implementation is generated for you.
+
+| Protocol | What you get | Synthesized? |
+| --- | --- | --- |
+| `Equatable` | `==` and `!=` value comparison | Yes |
+| `Hashable` | Use as a `Set` member or dictionary key (`hash(into:)`) | Yes |
+| `Comparable` | Ordering with `<`, `>`, and `.sorted()` | No (provide `<`) |
+| `Codable` | Encode/decode to JSON & other formats — see [Networking](/networking) | Yes |
+| `Identifiable` | A stable `id` — required by SwiftUI `List`/`ForEach` | If you add `id` |
+| `CustomStringConvertible` | A custom `description` used by `print` and `\(...)` | No |
+
+```swift
+struct Task: Identifiable, Codable, Equatable, Hashable {
+    let id = UUID()
+    var title: String
+    var isDone = false
+}
+// ==, hash(into:), and Codable are all synthesized automatically.
+
+struct Temperature: Comparable {
+    let celsius: Double
+    static func < (lhs: Temperature, rhs: Temperature) -> Bool {
+        lhs.celsius < rhs.celsius
+    }
+    // == is synthesized; defining < unlocks <=, >, >=, and .sorted()
+}
+```
+
+<Callout type="rn">
+
+`Identifiable`'s `id` is exactly React's `key` prop — SwiftUI uses it to diff and reorder rows in a `List` or `ForEach`, just like React's reconciler uses `key`. `Codable` is your `JSON.parse` / `JSON.stringify`, but compile-time-checked against the type's shape instead of returning `any`.
+
+</Callout>
+
+## Conditional conformance
+
+A generic type can conform to a protocol *only when its element type does*. Express that with a `where` clause on the extension:
+
+```swift
+extension Array: Describable where Element: Describable {
+    var summary: String {
+        "[" + map(\.summary).joined(separator: ", ") + "]"
+    }
+}
+
+[Task(title: "A"), Task(title: "B")].summary   // works: Element is Describable
+[1, 2, 3].summary                              // compile error: Int isn't Describable
+```
+
+This is how the standard library makes `Array` itself `Equatable` only when its `Element` is `Equatable`, `Hashable` when `Element` is `Hashable`, and so on — the conformance propagates with the contents.
+
+<Callout type="note">
+
+Conditional conformance is what lets `[Task]` be `Equatable` automatically: because `Task` is `Equatable`, the standard library's `extension Array: Equatable where Element: Equatable` kicks in. You rarely write these yourself, but understanding them explains why some `==` comparisons "just work" and others don't. The generic constraint syntax is covered in [Generics](/generics).
+
+</Callout>

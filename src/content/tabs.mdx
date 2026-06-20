@@ -1,0 +1,340 @@
+---
+title: "Tabs"
+description: "TabView for the bottom tab bar — labels, badges, programmatic selection, per-tab navigation stacks, and swipeable pages."
+eyebrow: "SwiftUI"
+---
+
+`TabView` is SwiftUI's bottom tab bar — the same role as React Navigation's bottom tab
+navigator. It hosts a small set of peer destinations, keeps every tab mounted with its
+state intact, and (with one swipeable variant) doubles as a paged carousel. This page
+covers both the modern `Tab` API and the classic `.tabItem` form you'll still read everywhere.
+
+## TabView basics
+
+The established API attaches a `.tabItem { Label(...) }` to each top-level view. `Label`
+pairs text with an SF Symbol via `systemImage`, and the tab bar renders that pairing:
+
+```swift
+TabView {
+    HomeScreen()
+        .tabItem { Label("Home", systemImage: "house") }
+
+    SearchScreen()
+        .tabItem { Label("Search", systemImage: "magnifyingglass") }
+
+    ProfileScreen()
+        .tabItem { Label("Profile", systemImage: "person.crop.circle") }
+}
+```
+
+Each child view is a tab. The order in the closure is the order in the bar, and SwiftUI
+picks the first tab on launch. This `.tabItem` form has shipped since iOS 13, so it's what
+you'll find in the vast majority of code and tutorials.
+
+<Callout type="rn">
+
+In React Navigation you register screens on a navigator:
+
+```jsx
+const Tab = createBottomTabNavigator()
+
+<Tab.Navigator>
+  <Tab.Screen name="Home" component={HomeScreen} />
+  <Tab.Screen name="Search" component={SearchScreen} />
+</Tab.Navigator>
+```
+
+SwiftUI inlines the same idea: each view *is* a screen, and `.tabItem` is its
+`tabBarLabel` + `tabBarIcon`. There's no separate navigator object to configure.
+
+</Callout>
+
+<Callout type="note" title="Tabs stay alive">
+Switching tabs does **not** unmount the others. A tab you've left keeps its scroll
+position, form input, and `@State` exactly as you left it — just like `lazy` /
+`unmountOnBlur={false}` behavior in React Navigation, but it's the default here.
+</Callout>
+
+## The newer `Tab` API (iOS 18+)
+
+iOS 18 introduced a dedicated `Tab` builder that reads top-down: label and icon first,
+content in a trailing closure. It's clearer and is the form Apple steers new code toward.
+
+```swift
+TabView {
+    Tab("Home", systemImage: "house") {
+        HomeScreen()
+    }
+    Tab("Search", systemImage: "magnifyingglass") {
+        SearchScreen()
+    }
+    Tab("Profile", systemImage: "person.crop.circle") {
+        ProfileScreen()
+    }
+}
+```
+
+Both snippets render an identical bar. The difference is purely authoring ergonomics —
+the metadata sits before the content instead of dangling off the bottom of it.
+
+<Callout type="warn" title="Mind the deployment target">
+`Tab("…", systemImage:)` requires **iOS 18.0+** (and macOS 15, watchOS 11, etc.). If you
+support iOS 17 or earlier, stick with the `.tabItem { Label(...) }` form — it's available
+back to iOS 13 and works on every target. The two styles can't be mixed within one
+`TabView`; pick one based on your minimum OS.
+</Callout>
+
+| | `.tabItem { Label }` | `Tab("…", systemImage:)` |
+|---|---|---|
+| Available since | iOS 13 | iOS 18 |
+| Use in new code | when you support iOS 17- | preferred when iOS 18+ |
+| Selection tagging | `.tag(value)` on the view | `value:` parameter on `Tab` |
+| Reads | content first, label trailing | label first, content trailing |
+
+## Programmatic selection
+
+To switch tabs from code (deep links, "go to cart" buttons, resetting after an action),
+bind `selection:` to state and give every tab a `value` of the same type. An enum keeps
+the values self-documenting and exhaustive:
+
+```swift
+enum AppTab: Hashable {
+    case home, search, profile
+}
+
+struct RootView: View {
+    @State private var selection: AppTab = .home
+
+    var body: some View {
+        TabView(selection: $selection) {
+            Tab("Home", systemImage: "house", value: .home) {
+                HomeScreen()
+            }
+            Tab("Search", systemImage: "magnifyingglass", value: .search) {
+                SearchScreen()
+            }
+            Tab("Profile", systemImage: "person.crop.circle", value: .profile) {
+                ProfileScreen()
+            }
+        }
+    }
+}
+
+// Jump anywhere in code:
+selection = .search
+```
+
+On the classic API, the equivalent is a `.tag(...)` modifier on each tagged view:
+
+```swift
+TabView(selection: $selection) {
+    HomeScreen()
+        .tabItem { Label("Home", systemImage: "house") }
+        .tag(AppTab.home)
+
+    SearchScreen()
+        .tabItem { Label("Search", systemImage: "magnifyingglass") }
+        .tag(AppTab.search)
+}
+```
+
+<Callout type="warn" title="selection and value/tag are a pair">
+Either provide a `selection` binding **and** a `value`/`.tag` on every tab (matching the
+binding's type), or provide neither. A `value:` with no `selection` binding triggers
+the classic compile error *"Cannot convert value of type 'AppTab' to expected argument
+type 'Never'."* And a tab without a tag simply can't be selected programmatically.
+</Callout>
+
+<Callout type="rn">
+
+This is React Navigation's `navigation.navigate("Search")` — but state-driven. Instead of
+calling an imperative navigate, you mutate the bound `selection` and SwiftUI reconciles
+the bar. The binding is two-way, so tapping a tab updates `selection` too — handy for
+"double-tap the active tab to scroll to top" logic.
+
+</Callout>
+
+## Badges
+
+Attach `.badge(...)` to a tab to surface a count or a short string on its icon. It takes
+an `Int` (hidden automatically at zero) or a `String`:
+
+```swift
+TabView {
+    Tab("Inbox", systemImage: "tray") {
+        InboxScreen()
+    }
+    .badge(unreadCount)          // numeric — disappears when 0
+
+    Tab("Alerts", systemImage: "bell") {
+        AlertsScreen()
+    }
+    .badge("!")                  // string badge
+
+    Tab("Profile", systemImage: "person.crop.circle") {
+        ProfileScreen()
+    }
+}
+```
+
+Because the badge reads a value, it updates reactively. Drive it from an `@Observable`
+model and the dot re-renders whenever the underlying count changes — no manual refresh:
+
+```swift
+@Observable
+final class InboxModel {
+    var unread = 0
+}
+
+// In the view:
+Tab("Inbox", systemImage: "tray") { InboxScreen() }
+    .badge(model.unread)
+```
+
+<Callout type="rn">
+`.badge(n)` is `tabBarBadge` on a React Navigation screen's `options`. The win here is
+that it's reactive by default: bind it to observable state and SwiftUI recomputes it for
+you, instead of you calling `setOptions` whenever the count changes.
+</Callout>
+
+## Each tab owns its `NavigationStack`
+
+The bottom tab label and the screen's top title are different things. To push detail
+screens and show a navigation title, each tab needs its **own** `NavigationStack` *inside*
+the tab — never wrap the whole `TabView` in a single stack:
+
+```swift
+TabView(selection: $selection) {
+    Tab("Tasks", systemImage: "checklist", value: .tasks) {
+        NavigationStack {
+            TaskListScreen()
+                .navigationTitle("My Tasks")
+                .navigationDestination(for: Task.self) { task in
+                    TaskDetailScreen(task: task)
+                }
+        }
+    }
+
+    Tab("Settings", systemImage: "gear", value: .settings) {
+        NavigationStack {
+            SettingsScreen()
+                .navigationTitle("Settings")
+        }
+    }
+}
+```
+
+<Callout type="warn" title="Stack per tab, not around the TabView">
+Each tab is an independent navigation world. Giving every tab its own `NavigationStack`
+preserves its push depth when you switch away and back — exactly the behavior users
+expect. Wrapping the entire `TabView` in one stack collapses them into a shared history
+and breaks per-tab back navigation.
+</Callout>
+
+<Callout type="rn">
+
+This is the nested-navigator pattern from React Navigation — a stack navigator inside each
+tab screen:
+
+```jsx
+<Tab.Screen name="Tasks">
+  {() => (
+    <TaskStack.Navigator>
+      <TaskStack.Screen name="List" component={TaskList} />
+      <TaskStack.Screen name="Detail" component={TaskDetail} />
+    </TaskStack.Navigator>
+  )}
+</Tab.Screen>
+```
+
+Same mental model: tabs go sideways between peers, the stack goes deeper within a tab.
+See [Navigation](/navigation) for the stack details.
+
+</Callout>
+
+## Page-style TabView (swipeable pages)
+
+Apply `.tabViewStyle(.page)` and the same `TabView` becomes a horizontally swipeable
+carousel with index dots instead of a bottom bar — ideal for onboarding flows and image
+galleries. Here you drop the labels and lay out content directly:
+
+```swift
+TabView {
+    OnboardingPage(title: "Welcome", image: "sparkles")
+    OnboardingPage(title: "Stay in sync", image: "arrow.triangle.2.circlepath")
+    OnboardingPage(title: "Get started", image: "checkmark.circle")
+}
+.tabViewStyle(.page)
+.indexViewStyle(.page(backgroundDisplayMode: .always))   // keep dots visible
+```
+
+Control the dots with `.page(indexDisplayMode:)`. Use `.never` to hide them entirely
+(common when you render your own progress indicator):
+
+```swift
+TabView(selection: $page) {
+    ForEach(slides) { slide in
+        SlideView(slide: slide).tag(slide.id)
+    }
+}
+.tabViewStyle(.page(indexDisplayMode: .never))
+```
+
+<Callout type="note" title="Page style is iOS only">
+`PageTabViewStyle` (`.page`) is available on iOS, iPadOS, and tvOS — not macOS or
+watchOS. It mirrors the old `UIPageViewController`. Pair it with a `selection` binding +
+`.tag` when you need to drive or read the current page programmatically.
+</Callout>
+
+<Callout type="rn">
+Page style is your `react-native-pager-view` / a horizontal `FlatList` with paging
+enabled — swipe between full-screen pages, dots for position. You get the gesture, paging,
+and index view for free instead of wiring a pager component.
+</Callout>
+
+## Customizing the tab bar appearance
+
+Most styling is per-tab and declarative: the SF Symbol you pass to `systemImage`, the
+label text, and badges. SwiftUI also exposes a few bar-level modifiers — for example,
+controlling background visibility:
+
+```swift
+TabView { /* tabs */ }
+    .toolbarBackground(.visible, for: .tabBar)
+    .toolbarBackground(Color(.systemBackground), for: .tabBar)
+    .toolbarColorScheme(.dark, for: .tabBar)
+```
+
+For deeper control — selected/unselected icon tint, custom fonts on the labels, or a fully
+opaque vs. blurred background across the whole app — SwiftUI doesn't yet expose every knob,
+so you drop to the UIKit appearance proxy. Configure a `UITabBarAppearance` once at app
+startup and it applies globally:
+
+```swift
+init() {
+    let appearance = UITabBarAppearance()
+    appearance.configureWithOpaqueBackground()
+    appearance.backgroundColor = UIColor.systemBackground
+
+    let item = appearance.stackedLayoutAppearance
+    item.selected.iconColor = .systemBlue
+    item.normal.iconColor = .systemGray
+
+    UITabBar.appearance().standardAppearance = appearance
+    UITabBar.appearance().scrollEdgeAppearance = appearance
+}
+```
+
+<Callout type="warn" title="UITabBarAppearance is a global escape hatch">
+The appearance proxy mutates **all** tab bars in the process, not just one `TabView`.
+That's fine for a single app-wide style, but it's not scoped or composable like a SwiftUI
+modifier — reach for it only when the native modifiers can't express what you need. Set it
+once (e.g. in your `App` `init`) rather than scattering it across views.
+</Callout>
+
+<Callout type="rn">
+This is the equivalent of `tabBarActiveTintColor`, `tabBarStyle`, and friends in React
+Navigation's `screenOptions` — except here the SwiftUI surface is thinner, so anything it
+doesn't cover means reaching into UIKit's `UITabBarAppearance`, much like dropping to a
+native module when the JS API falls short.
+</Callout>

@@ -1,0 +1,384 @@
+---
+title: "Animations"
+description: "Implicit and explicit animations, transitions, gestures, and keyframes — how SwiftUI tweens state changes for you."
+eyebrow: "SwiftUI"
+---
+
+Animation in SwiftUI is declarative: you never write a tween loop or interpolate a value
+by hand. You change state, and SwiftUI animates the *difference* between the old UI and the
+new one. This page covers the two ways to trigger animations, the `Animation` curves you
+pass them, view transitions, gesture-driven motion, and the iOS 17 timing animators.
+
+## Implicit animation: `.animation(_:value:)`
+
+The modern, value-scoped form attaches an animation to a view and replays it **only when the
+given value changes**. SwiftUI diffs the affected modifiers and tweens between them:
+
+```swift
+struct Box: View {
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(spacing: 20) {
+            RoundedRectangle(cornerRadius: 12)
+                .fill(.blue)
+                .frame(width: expanded ? 240 : 120, height: 120)
+                .animation(.spring, value: expanded)   // animates on `expanded` change
+
+            Button("Toggle") { expanded.toggle() }
+        }
+    }
+}
+```
+
+The `value:` argument is the trigger. When `expanded` flips, every animatable modifier *above*
+the `.animation` call (here, `frame`) interpolates. A change to any other state does not
+animate this view.
+
+<Callout type="rn">
+
+In React Native you'd reach for `Animated.Value`, an `Animated.spring`, `useRef`, and manual
+interpolation:
+
+```jsx
+const width = useRef(new Animated.Value(120)).current
+Animated.spring(width, { toValue: 240, useNativeDriver: false }).start()
+```
+
+In SwiftUI you describe the *end state* (`expanded ? 240 : 120`) and let the framework tween.
+No animated values, no drivers, no interpolation tables.
+
+</Callout>
+
+<Callout type="warn" title="The value-less form is deprecated">
+
+The old `.animation(_:)` overload — with no `value:` — is **deprecated** (since iOS 15). It
+animated *every* change to the view, including ones you never intended, which caused stray
+animations that were painful to track down. Always pass `value:` so the trigger is explicit:
+
+```swift
+.animation(.easeInOut)            // ❌ deprecated, animates everything
+.animation(.easeInOut, value: x)  // ✅ scoped to `x`
+```
+
+</Callout>
+
+## Explicit animation: `withAnimation`
+
+`withAnimation { ... }` wraps a **state mutation** and animates every view in the hierarchy
+that depends on that state. Use it when one change should drive motion across multiple views,
+or when the change happens in an event handler rather than a modifier:
+
+```swift
+withAnimation(.easeInOut(duration: 0.3)) {
+    store.tasks.removeAll { $0.isDone }
+}
+```
+
+Every view whose layout depends on `store.tasks` — the list, surrounding stacks, anything that
+reflows — animates together. You can also read back the animation's completion:
+
+```swift
+withAnimation(.bouncy) {
+    isMenuOpen.toggle()
+} completion: {
+    print("menu settled")     // runs when the animation finishes
+}
+```
+
+<Callout type="note" title="Implicit vs explicit">
+
+`.animation(_:value:)` is local — it animates one subtree when one value changes. `withAnimation`
+is global to a transaction — it animates *whatever the wrapped mutation touches*, anywhere in the
+tree. Reach for `withAnimation` first; drop down to `.animation(_:value:)` for fine-grained,
+per-view control.
+
+</Callout>
+
+<Callout type="rn">
+
+`withAnimation` is the closest thing to React Native's `LayoutAnimation.configureNext(...)`
+followed by a `setState` — declare the animation, then make the change, and the framework
+animates the resulting layout delta. SwiftUI's version is type-safe and composable, and it isn't
+limited to layout: it animates color, opacity, rotation, and any `Animatable` property too.
+
+</Callout>
+
+## Animation curves & timing
+
+The `Animation` value you pass to `.animation` or `withAnimation` describes the curve. The
+common ones:
+
+```swift
+.linear                       // constant speed
+.easeIn  .easeOut  .easeInOut // classic timing curves
+.spring                       // physically-modelled, default spring
+.bouncy                       // spring preset with extra bounce
+.smooth                       // spring preset, no bounce (gentle)
+.snappy                       // spring preset, quick settle
+.interpolatingSpring          // velocity-preserving spring (great for gestures)
+```
+
+Springs are the SwiftUI default for most motion because they preserve velocity when interrupted —
+re-triggering mid-animation continues naturally instead of snapping. The duration/bounce form
+gives you direct control:
+
+```swift
+.spring(duration: 0.4, bounce: 0.3)          // bounce 0...1
+.interpolatingSpring(duration: 0.5, bounce: 0.2, initialVelocity: 0)
+```
+
+Every curve is a value you can further configure with chained modifiers:
+
+```swift
+.easeInOut(duration: 0.8)
+    .delay(0.2)                    // wait before starting
+    .repeatForever(autoreverses: true)   // loop, reversing each pass
+    .speed(1.5)                    // run 1.5× faster
+
+.linear(duration: 1).repeatCount(3, autoreverses: false)
+```
+
+| Curve | Use it for |
+|---|---|
+| `.linear` | progress bars, constant scrolls |
+| `.easeInOut` | general UI moves where you want a defined duration |
+| `.spring` / `.smooth` | most interactive UI — natural, interruptible |
+| `.bouncy` / `.snappy` | playful affordances, toggles, likes |
+| `.interpolatingSpring` | gesture-driven motion that must preserve velocity |
+
+<Callout type="rn">
+
+These map onto the Reanimated / Animated easing world: `.easeInOut(duration:)` ≈
+`withTiming(value, { duration, easing })`, and `.spring`/`.bouncy` ≈ `withSpring(value, config)`.
+`.repeatForever(autoreverses:)` is `withRepeat(anim, -1, true)`. The difference: in SwiftUI the
+curve is decoupled from the value — one `Animation` describes *how*, your state describes *what*.
+
+</Callout>
+
+## Transitions: animating insertion & removal
+
+A view added or removed via `if` (or `ForEach` churn) doesn't tween its frame — it just appears
+or vanishes. `.transition(...)` defines *how* a view enters and exits, and the change must be
+wrapped in an animation to play:
+
+```swift
+struct Banner: View {
+    @State private var show = false
+
+    var body: some View {
+        VStack {
+            if show {
+                Text("Saved!")
+                    .padding()
+                    .background(.green, in: .capsule)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            Button("Toggle") {
+                withAnimation(.spring) { show.toggle() }
+            }
+        }
+    }
+}
+```
+
+Built-in transitions:
+
+```swift
+.transition(.opacity)                 // fade in/out
+.transition(.scale)                   // grow/shrink from center
+.transition(.slide)                   // slide in from leading, out to trailing
+.transition(.move(edge: .bottom))     // slide from a specific edge
+.transition(.scale.combined(with: .opacity))   // compose two
+```
+
+Use `.asymmetric` when entering and leaving should differ — e.g. drop in from the top, fade out:
+
+```swift
+.transition(.asymmetric(
+    insertion: .move(edge: .top).combined(with: .opacity),
+    removal:   .opacity
+))
+```
+
+<Callout type="warn" title="Transitions need an animated change">
+
+A `.transition` only plays if the `if` condition flips **inside** a `withAnimation` block (or the
+toggling value carries an `.animation(_:value:)`). Toggle the boolean directly with no animation
+and the view will pop in/out with no transition at all.
+
+</Callout>
+
+<Callout type="rn">
+
+`.transition` is SwiftUI's declarative enter/exit animation — conceptually the layout animations
+you'd get from `LayoutAnimation` or Reanimated's `entering`/`exiting` props
+(`Animated.View entering={SlideInUp}`). You attach the effect to the view; SwiftUI plays it when
+the view mounts or unmounts.
+
+</Callout>
+
+## Matched geometry (hero transitions)
+
+`matchedGeometryEffect(id:in:)` links the geometry of two views sharing an `id` in a `Namespace`.
+When one is removed and the other inserted in the same animated transaction, SwiftUI interpolates
+their frames so a single element appears to fly from one position to another — the hero / shared-
+element transition:
+
+```swift
+struct Hero: View {
+    @Namespace private var ns
+    @State private var zoomed = false
+
+    var body: some View {
+        VStack {
+            if zoomed {
+                Circle().fill(.blue)
+                    .matchedGeometryEffect(id: "dot", in: ns)
+                    .frame(width: 200, height: 200)
+            } else {
+                Circle().fill(.blue)
+                    .matchedGeometryEffect(id: "dot", in: ns)
+                    .frame(width: 60, height: 60)
+            }
+        }
+        .onTapGesture { withAnimation(.spring) { zoomed.toggle() } }
+    }
+}
+```
+
+<Callout type="note">
+
+The `@Namespace` scopes the matching so ids don't collide across screens. `matchedGeometryEffect`
+links *geometry only* (frame, size) — the regular transition mechanisms still control how each
+view fades or scales during the swap.
+
+</Callout>
+
+## A `@State`-driven example: a loading spinner
+
+Combining a curve, `repeatForever`, and an implicit animation gives you a continuous spinner with
+no animation loop and no timer:
+
+```swift
+struct Spinner: View {
+    @State private var spinning = false
+
+    var body: some View {
+        Image(systemName: "arrow.triangle.2.circlepath")
+            .font(.largeTitle)
+            .rotationEffect(.degrees(spinning ? 360 : 0))
+            .animation(
+                .linear(duration: 1).repeatForever(autoreverses: false),
+                value: spinning
+            )
+            .onAppear { spinning = true }
+    }
+}
+```
+
+`onAppear` flips `spinning` once; the `repeatForever` curve keeps the 0→360° rotation looping. The
+same shape works for pulsing (`scaleEffect`), breathing opacity, or a shimmer placeholder.
+
+## Phase & keyframe animators (iOS 17)
+
+`phaseAnimator` walks a view through a sequence of discrete **phases**, animating between each. It
+loops on its own, or steps once per `trigger` change. You get the current phase and return the
+view styled for it:
+
+```swift
+// Loop forever through phases:
+Image(systemName: "heart.fill")
+    .phaseAnimator([1.0, 1.3, 1.0]) { view, scale in
+        view.scaleEffect(scale)
+    } animation: { _ in .bouncy }
+
+// Or fire once per trigger (e.g. a tap):
+@State private var likes = 0
+
+Image(systemName: "bell")
+    .phaseAnimator([0.0, -20, 20, 0.0], trigger: likes) { view, angle in
+        view.rotationEffect(.degrees(angle))
+    }
+    .onTapGesture { likes += 1 }      // shakes once each tap
+```
+
+`keyframeAnimator` is the heavier sibling: it drives **multiple properties independently along
+their own timelines** from a starting value, triggered by a value change:
+
+```swift
+struct Bounce: Equatable { var y = 0.0; var scale = 1.0 }
+
+Image(systemName: "star.fill")
+    .keyframeAnimator(initialValue: Bounce(), trigger: likes) { view, v in
+        view.offset(y: v.y).scaleEffect(v.scale)
+    } keyframes: { _ in
+        KeyframeTrack(\.y) {
+            CubicKeyframe(-60, duration: 0.2)
+            CubicKeyframe(0,   duration: 0.3)
+        }
+        KeyframeTrack(\.scale) {
+            CubicKeyframe(1.3, duration: 0.25)
+            CubicKeyframe(1.0, duration: 0.25)
+        }
+    }
+```
+
+<Callout type="rn">
+
+`phaseAnimator` is a declarative version of chaining `Animated.sequence([...])` through fixed
+steps. `keyframeAnimator` maps to Reanimated keyframes (`withKeyframe`) where several properties
+follow separate tracks. The win: SwiftUI owns the clock, so you don't manage animation objects or
+clean them up.
+
+</Callout>
+
+## Gesture-driven animation
+
+A gesture's `onChanged` updates state every frame (you usually *don't* animate that — it tracks
+the finger 1:1), and `onEnded` animates the settle. Here a card follows the drag, then springs
+back:
+
+```swift
+struct DragCard: View {
+    @State private var offset = CGSize.zero
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 16)
+            .fill(.blue)
+            .frame(width: 200, height: 280)
+            .offset(offset)
+            .gesture(
+                DragGesture()
+                    .onChanged { offset = $0.translation }        // track, no animation
+                    .onEnded { _ in
+                        withAnimation(.interpolatingSpring) {     // animate the release
+                            offset = .zero
+                        }
+                    }
+            )
+    }
+}
+```
+
+`.interpolatingSpring` is the right curve here: it preserves the finger's velocity at release, so
+fast flicks settle faster than slow drags. For richer gesture state (idle / pressing / dragging),
+use `@GestureState`, which automatically resets when the gesture ends.
+
+<Callout type="note" title="Animatable, briefly">
+
+Anything that conforms to `Animatable` can be tweened by exposing an `animatableData` property.
+Most modifiers (frame, offset, opacity, rotation, color) already conform, so you rarely write it
+yourself — you only reach for `Animatable` to animate a *custom* value, like a `Shape`'s path
+parameter (e.g. an arc's sweep angle) that SwiftUI can't interpolate on its own.
+
+</Callout>
+
+<Callout type="rn">
+
+A SwiftUI `DragGesture` attached with `.gesture(...)` is your `PanGestureHandler` /
+`Gesture.Pan()`. `onChanged`/`onEnded` are the gesture's active/end phases. The key parallel:
+update state cheaply during the drag, then animate only the release — exactly how you'd structure
+a Reanimated `useAnimatedGestureHandler` with a `withSpring` in `onEnd`.
+
+</Callout>

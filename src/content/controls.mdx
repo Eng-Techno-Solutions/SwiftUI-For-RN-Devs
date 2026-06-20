@@ -1,0 +1,427 @@
+---
+title: "Controls & Input"
+description: "Buttons, text fields, toggles, sliders, pickers, and forms — the interactive building blocks of a SwiftUI screen."
+eyebrow: "SwiftUI"
+---
+
+Controls are where your UI meets the user. In React Native you reach for `Button`,
+`TouchableOpacity`, `TextInput`, `Switch`, and a grab-bag of community picker libraries.
+SwiftUI ships all of these first-class, and every value-bound control follows the same
+pattern: a `Binding` (`$value`) that reads *and* writes your state in one connection.
+This page covers the controls you'll use on nearly every screen.
+
+## Button
+
+A `Button` takes an action and a label. The simplest form is a title string plus a
+trailing closure — that closure is your `onPress`:
+
+```swift
+Button("Save") { save() }                  // title + action
+
+Button {
+    save()
+} label: {
+    Label("Save", systemImage: "checkmark") // custom label view
+}
+```
+
+The `label:` form accepts any view, so you can compose icons, stacks, and text freely.
+`Label` is the idiomatic text-plus-SF-Symbol pairing and adapts to context automatically.
+
+<Callout type="rn">
+
+In React Native a pressable is markup with an `onPress` prop:
+
+```jsx
+<TouchableOpacity onPress={save}>
+  <Text>Save</Text>
+</TouchableOpacity>
+```
+
+In SwiftUI the action comes first and the label is the content. There's no separate
+`Button` vs `TouchableOpacity` decision — `Button` *is* the tappable primitive, and you
+restyle it rather than swapping components.
+
+</Callout>
+
+### Roles
+
+A `role` communicates intent to the system, which then applies the right styling and
+placement (e.g. red text for destructive actions, prominent positioning for cancel in a
+confirmation dialog):
+
+```swift
+Button("Delete", role: .destructive) { delete() }
+Button("Cancel", role: .cancel) { dismiss() }
+```
+
+You'll see roles matter most inside `.alert`, `.confirmationDialog`, and `List`
+`.swipeActions`, where the system arranges and colors buttons by role for you.
+
+### Button styles
+
+`.buttonStyle` swaps the entire visual treatment. The three you'll use constantly:
+
+```swift
+Button("Bordered") {}        .buttonStyle(.bordered)            // tinted, subtle fill
+Button("Prominent") {}       .buttonStyle(.borderedProminent)   // filled, primary CTA
+Button("Plain") {}           .buttonStyle(.plain)               // no chrome — just the label
+
+Button("Buy", role: .destructive) {}
+    .buttonStyle(.borderedProminent)
+    .tint(.red)              // override the accent color
+    .controlSize(.large)     // .mini, .small, .regular, .large
+```
+
+| Style | Look | Use for |
+| --- | --- | --- |
+| `.borderedProminent` | Filled, accent-colored | The primary action on a screen |
+| `.bordered` | Light tinted fill | Secondary actions |
+| `.plain` | No background | Inline buttons, custom-styled labels |
+| `.borderless` | Text-only, tappable | List rows, toolbars |
+
+<Callout type="tip">
+`.tint(_:)` recolors a control to your accent without writing a custom style. For
+buttons, toggles, sliders, and more, prefer `.tint` over `.foregroundStyle` — it's the
+modern, control-aware way to theme a single control.
+</Callout>
+
+## TextField
+
+`TextField` is your `TextInput`. It binds to a `String` with `$`, which makes it a
+controlled input — the binding combines `value` and `onChangeText` into one connection:
+
+```swift
+@State private var name = ""
+
+TextField("Name", text: $name)              // "Name" is the placeholder
+    .textFieldStyle(.roundedBorder)
+    .textInputAutocapitalization(.never)
+    .autocorrectionDisabled()
+```
+
+<Callout type="rn">
+
+In React Native you wire value and change handler separately:
+
+```jsx
+const [name, setName] = useState("")
+<TextInput value={name} onChangeText={setName} placeholder="Name" />
+```
+
+In SwiftUI, `text: $name` *is* both. The first argument is the placeholder, not a label
+that renders above the field. Mutating `name` anywhere updates the field, and typing
+updates `name` — same two-way data flow, half the boilerplate.
+
+</Callout>
+
+### Keyboard type, submit, and content type
+
+These modifiers map almost one-to-one onto React Native's `TextInput` props:
+
+```swift
+TextField("Email", text: $email)
+    .keyboardType(.emailAddress)            // .numberPad, .phonePad, .decimalPad, .URL
+    .textContentType(.emailAddress)         // enables autofill suggestions
+    .submitLabel(.next)                     // the keyboard's return-key label
+    .onSubmit { focusedField = .password }  // fires on return
+```
+
+`.submitLabel` controls the return key's title (`.done`, `.go`, `.search`, `.send`,
+`.next`, `.continue`…) and `.onSubmit` runs when the user submits — the equivalent of
+`onSubmitEditing`.
+
+<Callout type="rn">
+
+| React Native prop | SwiftUI modifier |
+| --- | --- |
+| `keyboardType="email-address"` | `.keyboardType(.emailAddress)` |
+| `keyboardType="numeric"` | `.keyboardType(.numberPad)` |
+| `autoCapitalize="none"` | `.textInputAutocapitalization(.never)` |
+| `autoCorrect={false}` | `.autocorrectionDisabled()` |
+| `returnKeyType="next"` | `.submitLabel(.next)` |
+| `onSubmitEditing` | `.onSubmit { … }` |
+| `textContentType="emailAddress"` | `.textContentType(.emailAddress)` |
+
+</Callout>
+
+### Multiline TextField
+
+Pass `axis: .vertical` and the field grows vertically as the user types, expanding within
+an optional `lineLimit` range instead of scrolling:
+
+```swift
+TextField("Notes", text: $notes, axis: .vertical)
+    .lineLimit(3...8)                       // starts at 3 lines, grows to 8
+    .textFieldStyle(.roundedBorder)
+```
+
+### SecureField
+
+`SecureField` is a `TextField` that masks input — React Native's
+`secureTextEntry={true}`. Same binding, same modifiers:
+
+```swift
+@State private var password = ""
+
+SecureField("Password", text: $password)
+    .textContentType(.password)             // .newPassword to suggest a strong one
+    .submitLabel(.go)
+```
+
+<Callout type="rn">
+`SecureField` is a dedicated view rather than a `TextField` prop. In RN you'd write
+`<TextInput secureTextEntry />`; in SwiftUI you swap `TextField` for `SecureField`. All
+the keyboard and content-type modifiers still apply.
+</Callout>
+
+### TextEditor
+
+For large, scrolling, multi-line text (a `<TextInput multiline>` that fills space), use
+`TextEditor`. It binds to a `String` and behaves like a mini text view:
+
+```swift
+@State private var bio = ""
+
+TextEditor(text: $bio)
+    .frame(minHeight: 120)
+    .scrollContentBackground(.hidden)       // hide the default background to recolor it
+```
+
+<Callout type="note">
+Reach for a multiline `TextField(axis: .vertical)` when you want a field that grows with
+content inside a form. Reach for `TextEditor` when you need a dedicated, scrollable
+editing area with a fixed frame — like a note or comment composer.
+</Callout>
+
+## Managing focus with @FocusState
+
+`@FocusState` tracks and controls which field is focused, letting you move focus
+programmatically or dismiss the keyboard — the job you'd do with `ref.focus()` and
+`Keyboard.dismiss()` in React Native.
+
+For a single field, bind a `Bool`:
+
+```swift
+@FocusState private var isFocused: Bool
+
+TextField("Search", text: $query)
+    .focused($isFocused)
+
+Button("Dismiss") { isFocused = false }     // closes the keyboard
+```
+
+For multiple fields, back it with an enum and advance through them on submit:
+
+```swift
+struct LoginForm: View {
+    enum Field { case email, password }
+
+    @State private var email = ""
+    @State private var password = ""
+    @FocusState private var focused: Field?
+
+    var body: some View {
+        Form {
+            TextField("Email", text: $email)
+                .focused($focused, equals: .email)
+                .submitLabel(.next)
+                .onSubmit { focused = .password }
+
+            SecureField("Password", text: $password)
+                .focused($focused, equals: .password)
+                .submitLabel(.go)
+                .onSubmit { signIn() }
+
+            Button("Sign In") { signIn() }
+        }
+    }
+}
+```
+
+<Callout type="rn">
+`@FocusState` plus `.focused($field, equals:)` replaces juggling input refs. Setting the
+state value focuses a field; setting it to `nil` (or `false`) dismisses the keyboard —
+the declarative version of `inputRef.current?.focus()` / `Keyboard.dismiss()`.
+</Callout>
+
+## Toggle
+
+`Toggle` is a `Switch`, bound to a `Bool`:
+
+```swift
+@State private var notifications = true
+
+Toggle("Notifications", isOn: $notifications)
+    .tint(.green)                           // the "on" track color
+```
+
+The label can be any view via the trailing-closure form, and toggles inside a `Form`
+render as full-width rows with the switch trailing — the native iOS Settings look.
+
+<Callout type="rn">
+
+```jsx
+<Switch value={notifications} onValueChange={setNotifications} />
+```
+
+becomes `Toggle("Notifications", isOn: $notifications)`. The binding handles both
+`value` and `onValueChange`, and the label is built in rather than a sibling `<Text>`.
+
+</Callout>
+
+## Slider & Stepper
+
+`Slider` selects a continuous value from a range; the binding is a floating-point number.
+`Stepper` increments/decrements a discrete value with − and + buttons:
+
+```swift
+@State private var volume = 0.5
+@State private var quantity = 1
+
+Slider(value: $volume, in: 0...1)
+Slider(value: $volume, in: 0...100, step: 5) {
+    Text("Volume")                          // accessibility label (hidden in default style)
+} minimumValueLabel: {
+    Image(systemName: "speaker")
+} maximumValueLabel: {
+    Image(systemName: "speaker.wave.3")
+}
+
+Stepper("Quantity: \(quantity)", value: $quantity, in: 1...10)
+Stepper("Step by 2", value: $quantity, in: 0...100, step: 2)
+```
+
+<Callout type="rn">
+There's no first-party `Slider`/`Stepper` in core React Native —
+you'd pull in `@react-native-community/slider` and build a stepper by hand. SwiftUI
+gives you both natively, each driven by a single value binding and a `ClosedRange` for
+bounds. Add `step:` to snap to increments.
+</Callout>
+
+## Picker
+
+`Picker` is one control that becomes a dropdown menu, a segmented control, or a spinning
+wheel depending on `.pickerStyle`. It binds a `selection` to whatever each option's `.tag`
+holds — the tag type must match the binding type exactly, or nothing appears selected:
+
+```swift
+enum Priority: String, CaseIterable, Identifiable {
+    case low, medium, high
+    var id: Self { self }
+}
+
+@State private var priority: Priority = .medium
+
+Picker("Priority", selection: $priority) {
+    ForEach(Priority.allCases) { p in
+        Text(p.rawValue.capitalized).tag(p)
+    }
+}
+.pickerStyle(.segmented)        // .menu (default), .wheel, .inline, .navigationLink
+```
+
+| Style | Renders as | Best for |
+| --- | --- | --- |
+| `.menu` | Tappable label → popup menu | A handful of options, compact rows |
+| `.segmented` | Horizontal segmented control | 2–5 mutually exclusive choices |
+| `.wheel` | Spinning drum | Many options, classic iOS feel |
+| `.inline` | Selectable list rows | Inside a `Form`/`List` section |
+| `.navigationLink` | Pushes a selection screen | Long lists in settings |
+
+<Callout type="rn">
+
+In React Native you'd use `@react-native-picker/picker` for a wheel/dropdown and
+`SegmentedControl` for segments — two different components. SwiftUI is one `Picker` plus a
+style modifier. The critical rule: every option's `.tag(value)` must be the **same type**
+as the `selection` binding. If your binding is `Priority`, tag with `Priority` values, not
+strings — a type mismatch silently breaks selection.
+
+</Callout>
+
+<Callout type="warn" title="Tag the right type">
+A common pitfall: binding to an optional like `Priority?` but tagging with non-optional
+`Priority` values. The tags must be `Priority?` (e.g. `.tag(Priority.low as Priority?)`)
+to match, or selection won't stick. Keep binding and tag types identical.
+</Callout>
+
+### DatePicker
+
+`DatePicker` binds to a `Date` and lets you pick a date, a time, or both:
+
+```swift
+@State private var due = Date()
+
+DatePicker("Due", selection: $due, displayedComponents: .date)
+DatePicker("Reminder", selection: $due,
+           displayedComponents: [.date, .hourAndMinute])
+    .datePickerStyle(.graphical)            // .compact (default), .wheel, .graphical
+```
+
+You can also constrain the range with `in:` — e.g. `in: Date()...` to disallow past dates.
+
+### ColorPicker
+
+`ColorPicker` binds to a `Color` and presents the system color picker:
+
+```swift
+@State private var tint = Color.blue
+
+ColorPicker("Accent", selection: $tint)
+ColorPicker("Accent", selection: $tint, supportsOpacity: false)
+```
+
+## Form, Section & LabeledContent
+
+A `Form` arranges its controls into the grouped, inset, iOS-Settings appearance — for
+free. Wrap related rows in `Section`s with headers (and optional footers):
+
+```swift
+Form {
+    Section("Profile") {
+        TextField("Name", text: $name)
+        TextField("Email", text: $email)
+            .keyboardType(.emailAddress)
+        DatePicker("Birthday", selection: $birthday, displayedComponents: .date)
+    }
+
+    Section {
+        Toggle("Notifications", isOn: $notifications)
+        Picker("Theme", selection: $theme) {
+            Text("System").tag(Theme.system)
+            Text("Light").tag(Theme.light)
+            Text("Dark").tag(Theme.dark)
+        }
+    } header: {
+        Text("Preferences")
+    } footer: {
+        Text("Theme applies on next launch.")
+    }
+}
+```
+
+`LabeledContent` pairs a label with read-only (or trailing) content, giving you the
+standard "label on the left, value on the right" row used throughout Settings:
+
+```swift
+Form {
+    LabeledContent("Version", value: "2.4.1")
+    LabeledContent("Storage") {
+        ProgressView(value: 0.6)            // any trailing view
+    }
+}
+```
+
+<Callout type="tip">
+`Form` auto-styles every control inside it — `TextField`s lose their border, `Toggle`s
+and `Picker`s become full rows, sections get inset grouping. Don't add
+`.textFieldStyle(.roundedBorder)` inside a `Form`; let the form's styling win. Use `Form`
+for settings and data-entry screens to get the platform look without custom layout.
+</Callout>
+
+<Callout type="rn">
+A `Form` is the SwiftUI answer to hand-building a settings screen out of `ScrollView` +
+`View` rows + dividers. You get grouped sections, inset corners, automatic row styling,
+and correct keyboard avoidance with zero layout code. For list-of-data screens see
+[Lists & ScrollViews](/lists); for moving between screens see [Navigation](/navigation).
+</Callout>

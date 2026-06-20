@@ -1,0 +1,432 @@
+---
+title: "Error Handling"
+description: "throws, do/catch, the try variants, defer, and Result — Swift's typed, explicit alternative to exceptions."
+eyebrow: "Swift Language"
+---
+
+Swift errors are values, not control-flow magic. There's no stack-unwinding `throw` that
+silently blows past five call frames — every function that can fail says so in its signature,
+and every call site that can fail is marked with `try`. The compiler enforces both. This makes
+failure paths as visible as the happy path, which is the whole point.
+
+## The `Error` protocol
+
+Anything you throw must conform to `Error` — an empty marker protocol with no requirements.
+The idiomatic choice is an `enum`, because failures usually come in a fixed set of cases, and
+associated values let each case carry context:
+
+```swift
+enum NetworkError: Error {
+    case badURL(String)
+    case noData
+    case decoding(field: String)
+    case http(status: Int)
+}
+```
+
+Each case is a distinct, pattern-matchable failure, and the associated values (`String`,
+`Int`, …) carry the detail you need to log, display, or recover. A `struct` also works when you
+want richer payloads:
+
+```swift
+struct ValidationError: Error {
+    let field: String
+    let reason: String
+}
+```
+
+<Callout type="rn">
+
+In JS you throw whatever you want — usually an `Error` or a string, and the `catch` block has
+no idea what it's getting until it inspects it at runtime:
+
+```jsx
+throw new Error("bad url")
+// or, worse:
+throw "bad url"
+```
+
+In Swift the thrown type is part of the design. An enum of cases is your discriminated union of
+failures — the compiler and the reader both know the full set up front.
+
+</Callout>
+
+## Declaring throwing functions
+
+Mark a function with `throws` (after the parameter list, before the return arrow) to say it can
+fail. Inside, `throw` an error to exit early with it:
+
+```swift
+func loadConfig(at path: String) throws -> Config {
+    guard !path.isEmpty else {
+        throw NetworkError.badURL(path)
+    }
+    guard let data = FileManager.default.contents(atPath: path) else {
+        throw NetworkError.noData
+    }
+    return try decode(data)
+}
+```
+
+`throws` goes between the parameters and the return type. A function that throws but returns
+nothing is just `func doWork() throws`. Throwing is the only way out of the function other than
+returning normally — there's no partial state to clean up unless you opened resources yourself
+(see [defer](#defer-for-guaranteed-cleanup)).
+
+<Callout type="rn">
+
+`throws` is the static, compiler-checked version of JSDoc's `@throws` — except it's enforced.
+A non-`throws` Swift function physically cannot throw, the way a JS function annotated
+`@throws` can still lie. If `loadConfig` is `throws`, every caller is forced to deal with that.
+
+</Callout>
+
+## Calling: `do` / `catch`
+
+A throwing call must be marked `try`, and the most complete way to handle the error is a
+`do` / `catch` block. `try` marks the *specific* expression that can fail, not the whole block:
+
+```swift
+do {
+    let config = try loadConfig(at: path)
+    print(config)
+} catch {
+    print("failed: \(error)")   // `error` is implicitly bound in a bare catch
+}
+```
+
+A bare `catch` gives you a constant named `error` for free — no `catch (e)` declaration. You
+can put several `try` calls inside one `do`; the first one that throws jumps straight to the
+matching `catch`.
+
+<Callout type="rn">
+
+`do` / `catch` is `try` / `catch`, with one sharp improvement: `try` annotates the exact call
+that can throw, so failure points are visible inline instead of hidden somewhere in a wrapped
+block.
+
+```jsx
+try {
+  const config = loadConfig(path) // which call can throw? unclear
+  render(config)
+} catch (error) {
+  console.error(error)
+}
+```
+
+In Swift you'd write `try loadConfig(at: path)` and `render(config)` with no `try`, making it
+obvious which line is the risky one.
+
+</Callout>
+
+## `try`, `try?`, and `try!`
+
+There are three flavors of `try`, and choosing the right one is most of error handling in
+practice:
+
+```swift
+let a = try loadConfig(at: path)    // propagates the error to the caller
+let b = try? loadConfig(at: path)   // Config? — nil on any error
+let c = try! loadConfig(at: path)   // Config — CRASHES if it throws
+```
+
+- **`try`** requires the enclosing function to be `throws` (it re-throws) or to be inside a
+  `do` / `catch`. Use it when the caller should decide what to do with the failure.
+- **`try?`** swallows the error and gives you an `Optional` — the value on success, `nil` on
+  any failure. Reach for it when you genuinely don't care *why* it failed, only that it did.
+  It pairs naturally with `??` and `if let`.
+- **`try!`** asserts the call cannot fail and traps (crashes) if it does. Only correct when a
+  throw would mean a programmer bug — e.g. loading a resource you ship inside the app bundle.
+
+```swift
+// try? + nil-coalescing for a safe default
+let config = (try? loadConfig(at: path)) ?? .default
+
+// try? + if let to branch on success
+if let config = try? loadConfig(at: path) {
+    apply(config)
+}
+```
+
+| Form    | On error        | Result type | Use when                                |
+| ------- | --------------- | ----------- | --------------------------------------- |
+| `try`   | propagates      | `T`         | the caller should handle the failure    |
+| `try?`  | returns `nil`   | `T?`        | you don't care why it failed            |
+| `try!`  | crashes (traps) | `T`         | a failure would be a programmer bug     |
+
+<Callout type="warn" title="try? hides the reason">
+`try?` collapses every possible error into a single `nil`. That's convenient, but you lose all
+diagnostic context — which error, which field, which status code. Don't use it on a code path
+where knowing the cause matters; use a real `catch` there instead.
+</Callout>
+
+<Callout type="rn">
+
+There's no JS equivalent of `try?` / `try!` — you'd hand-roll them:
+
+```jsx
+// try?  →  swallow and return undefined
+const config = (() => { try { return loadConfig(path) } catch { return undefined } })()
+
+// try!  →  let it throw and take down the process
+const forced = loadConfig(path)
+```
+
+Swift gives both as one-keyword operators, which keeps call sites readable.
+
+</Callout>
+
+## Pattern-matched `catch` clauses
+
+A `do` can have multiple `catch` clauses, and they pattern-match exactly like `switch` cases.
+This is where the enum-with-associated-values design pays off: you can catch specific cases,
+bind their payloads, downcast to a concrete error type, and fall through to a general handler:
+
+```swift
+do {
+    let config = try loadConfig(at: path)
+    apply(config)
+} catch NetworkError.badURL(let url) {
+    print("bad url: \(url)")                 // bind the associated value
+} catch NetworkError.http(let status) where status >= 500 {
+    print("server error \(status), retrying…")   // pattern + where clause
+} catch let error as NetworkError {
+    print("other network error: \(error)")   // downcast to a concrete type
+} catch {
+    print("unexpected: \(error)")            // catch-all; `error` is implicit
+}
+```
+
+You can also match several cases in one clause: `catch NetworkError.noData,
+NetworkError.decoding`. Clauses are checked top to bottom, first match wins — so order specific
+cases before broad ones, and keep a bare `catch` last to stay exhaustive.
+
+<Callout type="note" title="Exhaustiveness depends on the error type">
+With ordinary (untyped) `throws`, a `do` block isn't required to be exhaustive *unless* its
+function is non-throwing — in a `throws` function, unmatched errors simply propagate up. Inside
+a non-throwing context you must either catch everything (typically via a trailing bare `catch`)
+or the code won't compile.
+</Callout>
+
+## `defer` for guaranteed cleanup
+
+A `defer` block runs when the current scope exits — whether by returning normally, throwing, or
+breaking out. It's how you guarantee cleanup of resources you opened, with the cleanup code
+sitting right next to the acquisition:
+
+```swift
+func process(_ path: String) throws -> Result {
+    let handle = try FileHandle(forReadingFrom: URL(filePath: path))
+    defer { handle.closeFile() }   // runs no matter how we leave this scope
+
+    let raw = try handle.readToEnd()      // if this throws, the file still closes
+    return try parse(raw)                 // and here too
+}
+```
+
+Multiple `defer` blocks in the same scope run in **reverse** order (last declared, first to
+run), mirroring how you'd unwind nested resources. `defer` fires on every exit path, so you
+never leak a handle just because an error short-circuited the function.
+
+<Callout type="rn">
+
+`defer` is your `try { … } finally { … }`, but you place the cleanup at the point of
+acquisition instead of in a trailing `finally` far below:
+
+```jsx
+const handle = openFile(path)
+try {
+  return parse(handle.read())
+} finally {
+  handle.close()   // always runs
+}
+```
+
+Swift's `defer` keeps "open" and "close" adjacent and reads top-to-bottom.
+
+</Callout>
+
+## Propagating errors up the call stack
+
+If you call a throwing function inside another `throws` function and don't catch the error, it
+propagates automatically — you just mark the call with `try`. There's no rethrow boilerplate:
+
+```swift
+func loadUserSettings() throws -> Settings {    // also throws
+    let config = try loadConfig(at: settingsPath)  // not caught → propagates
+    let theme = try loadTheme(named: config.themeName)
+    return Settings(config: config, theme: theme)
+}
+
+// The error only stops where someone actually handles it:
+do {
+    let settings = try loadUserSettings()
+    apply(settings)
+} catch {
+    showAlert("Couldn't load settings: \(error)")
+}
+```
+
+The error travels up the chain, untouched, until it reaches a `do` / `catch` (or a `try?`).
+This is the same bubbling behavior as a JS exception, but it stops at the first function that
+*isn't* marked `throws` — the compiler won't let an error escape into a non-throwing function.
+
+<Callout type="tip">
+Add context as an error climbs by catching, wrapping, and re-throwing: `catch { throw
+AppError.settings(underlying: error) }`. This preserves the original cause while attaching a
+domain-specific layer the UI can switch on.
+</Callout>
+
+## `Result<Success, Failure>` and `.get()`
+
+`Result` is an enum that captures success-or-failure as a *value* you can store, pass around,
+and inspect later — instead of handling it immediately like `do` / `catch` forces. It's the
+classic shape for completion-handler callbacks:
+
+```swift
+enum Result<Success, Failure: Error> {
+    case success(Success)
+    case failure(Failure)
+}
+
+func fetch(_ url: URL, completion: (Result<Data, NetworkError>) -> Void) {
+    // … later, from a callback:
+    completion(.success(data))
+    // or completion(.failure(.noData))
+}
+
+fetch(url) { result in
+    switch result {
+    case .success(let data): handle(data)
+    case .failure(let error): show(error)
+    }
+}
+```
+
+`Result` and `throws` convert cleanly in both directions. `.get()` turns a `Result` back into a
+throwing call, and the `Result(catching:)` initializer turns a throwing closure into a
+`Result`:
+
+```swift
+// Result → throws: unwrap with try
+let data = try result.get()    // returns the value, or throws the .failure error
+
+// throws → Result: capture a throwing call
+let result = Result { try loadConfig(at: path) }   // Result<Config, Error>
+```
+
+<Callout type="note">
+Modern Swift prefers `async`/`await` with `throws` over callback-and-`Result` for asynchronous
+work — `let data = try await fetch(url)` reads top-to-bottom with no nesting. `Result` is still
+useful for storing a deferred outcome, bridging older callback APIs, and `@Published` state. See
+[Concurrency](/concurrency).
+</Callout>
+
+<Callout type="rn">
+
+`Result` is a settled, inspectable Promise — but synchronous, and you switch over it by hand:
+
+```jsx
+// JS: a rejected Promise carries the failure as a value too
+fetch(url)
+  .then(handle)
+  .catch(show)
+```
+
+A rejected Promise is conceptually `.failure`; a resolved one is `.success`. Swift's `await`
+on a throwing async function then maps onto `await` on a Promise that can reject.
+
+</Callout>
+
+## `rethrows`, typed throws, and throwing initializers
+
+A few more pieces complete the picture.
+
+**`rethrows`** marks a higher-order function that only throws *if the closure you pass it
+throws*. `map`, `filter`, and friends use this so they stay non-throwing for non-throwing
+closures:
+
+```swift
+func transform<T>(_ items: [T], _ body: (T) throws -> T) rethrows -> [T] {
+    try items.map(body)   // throws only when `body` does
+}
+
+transform([1, 2, 3]) { $0 * 2 }          // no try needed — closure can't throw
+try transform([1, 2, 3]) { try risky($0) }  // try required — closure throws
+```
+
+**Typed throws** (`throws(MyError)`, Swift 6.0+) lets a function declare the *exact* error type
+it throws, so `catch` can match it without downcasting and exhaustiveness is checked at compile
+time. Plain `throws` is shorthand for `throws(any Error)`:
+
+```swift
+func loadConfig(at path: String) throws(NetworkError) -> Config {
+    guard !path.isEmpty else { throw NetworkError.badURL(path) }
+    // …
+}
+
+do {
+    let config = try loadConfig(at: path)
+} catch {
+    // `error` is statically typed as NetworkError here — no `as?` needed
+    switch error {
+    case .badURL(let url): print(url)
+    default: break
+    }
+}
+```
+
+<Callout type="warn" title="Use typed throws sparingly">
+Typed throws requires Swift 6.0 / Xcode 16+, and it tightly couples callers to your concrete
+error type — if you add a new error type later it's a source-breaking change. The Swift team's
+guidance is to keep using plain `throws` (`any Error`) for most code; reach for typed throws in
+performance-sensitive or embedded contexts, or small self-contained modules.
+</Callout>
+
+**Throwing initializers** let `init` fail with a real error (richer than a failable `init?`
+that only returns `nil`):
+
+```swift
+struct User {
+    let email: String
+    init(email: String) throws {
+        guard email.contains("@") else {
+            throw ValidationError(field: "email", reason: "missing @")
+        }
+        self.email = email
+    }
+}
+
+let user = try User(email: rawInput)   // call sites use try, like any throwing call
+```
+
+## Errors vs optionals: which one?
+
+Both model "this might not produce a value." The deciding question is whether the *reason* for
+failure matters to the caller:
+
+| Use an `Optional` when…                          | Use a thrown error when…                           |
+| ------------------------------------------------ | -------------------------------------------------- |
+| there's exactly one obvious reason to fail       | there are several distinct failure reasons         |
+| "absent" is a normal, expected outcome           | failure is exceptional and needs explaining        |
+| the caller just needs a fallback (`?? default`)  | the caller needs to log, display, or branch on why |
+| e.g. `dict["key"]`, `Int("abc")`, array indexing | e.g. network calls, decoding, validation, file I/O |
+
+```swift
+// Optional: lookup failure has one meaning and a natural fallback
+let port = config["port"].flatMap(Int.init) ?? 8080
+
+// Error: decoding can fail several ways, and you want the reason
+let user = try JSONDecoder().decode(User.self, from: data)
+```
+
+A practical rule: if the answer to "why did it fail?" is *always the same and uninteresting*,
+return an `Optional`. If it's *several things and the caller will want to know which*, throw.
+And remember `try?` bridges the two — it downgrades any throwing call to an `Optional` the
+moment you stop caring about the reason. See [Optionals](/optionals) for the unwrapping side.
+
+<Callout type="rn">
+JS conflates these — a function returns `null`/`undefined` *or* throws, and there's no
+convention. Swift draws a clean line: `Optional` for expected absence, `throws` for explained
+failure. Pick based on whether the caller benefits from knowing *why*.
+</Callout>

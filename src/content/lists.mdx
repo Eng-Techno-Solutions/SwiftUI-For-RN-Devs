@@ -1,0 +1,474 @@
+---
+title: "Lists & ScrollViews"
+description: "List, ForEach, Section, and ScrollView with lazy stacks — rendering, editing, and scrolling collections of data in SwiftUI."
+eyebrow: "SwiftUI"
+---
+
+`List` is your `FlatList`, `ForEach` is your `.map()`, and `ScrollView` + `LazyVStack`
+covers everything that isn't a row. The big mental shift from React Native: SwiftUI lists
+are **lazy and row-recycling by default**, identity comes from `Identifiable` (not a
+`keyExtractor`), and swipe-to-delete, reorder, pull-to-refresh, and search are one-line
+modifiers rather than libraries.
+
+## List with static and dynamic rows
+
+A `List` is a scrolling container of rows. The simplest form passes a collection and a
+row builder — the trailing closure is your `renderItem`:
+
+```swift
+struct Task: Identifiable {
+    let id = UUID()
+    var title: String
+}
+
+struct TaskList: View {
+    let tasks: [Task]
+
+    var body: some View {
+        List(tasks) { task in
+            Text(task.title)
+        }
+    }
+}
+```
+
+You can also write rows by hand. Anything inside `List { }` becomes a row, so you can
+freely mix static rows with dynamic ones:
+
+```swift
+List {
+    Text("All Tasks")          // static row
+    Text("Pinned")             // static row
+    ForEach(tasks) { task in   // dynamic rows
+        Text(task.title)
+    }
+}
+```
+
+<Callout type="rn">
+
+In React Native you wire up data and a render function:
+
+```jsx
+<FlatList
+  data={tasks}
+  keyExtractor={(t) => t.id}
+  renderItem={({ item }) => <Text>{item.title}</Text>}
+/>
+```
+
+In SwiftUI the trailing closure is `renderItem`. There is **no `keyExtractor`** — SwiftUI
+reads the `id` from `Identifiable`, and that `id` is React's `key`. `List` recycles rows
+like `FlatList`, so it's the right tool for long, uniform data.
+
+</Callout>
+
+<Callout type="note">
+
+Lists are **lazy by default** — rows are built only as they scroll into view, the way
+`FlatList` virtualizes. You don't opt into this; `List` always does it.
+
+</Callout>
+
+## ForEach and identity
+
+`List(tasks) { }` is shorthand for a `List` wrapping a single `ForEach`. Reach for an
+explicit `ForEach` when you need sections, multiple groups, or row modifiers like
+`.onDelete`. `ForEach` needs a **stable identity** for every element. Three ways to give
+it one:
+
+```swift
+// 1. Element conforms to Identifiable — preferred
+ForEach(tasks) { task in TaskRow(task: task) }
+
+// 2. Point at a stable property with a key path
+ForEach(people, id: \.email) { person in Text(person.name) }
+
+// 3. The element IS its own id (must be Hashable + unique)
+ForEach(["Apple", "Banana", "Mango"], id: \.self) { Text($0) }
+```
+
+<Callout type="rn">
+
+`ForEach` is literally `.map()` returning views, and the `id` argument is the same
+contract as React's `key`: stable and unique per item. `Identifiable` is just a protocol
+that says "I expose an `id`" so you don't have to repeat `id: \.something` everywhere.
+
+</Callout>
+
+<Callout type="warn" title="Non-unique ids break the list">
+
+If two elements share an `id`, SwiftUI can't tell them apart — you get duplicated,
+dropped, or visually scrambled rows, and animations misfire, exactly like React's
+duplicate-`key` warning but **silent**. Never use `id: \.self` on a collection that can
+contain duplicates (e.g. `["a", "a"]`) or array **indices** as ids for data that
+reorders. Use a real unique key like a `UUID` or a database id.
+
+</Callout>
+
+## Sections with headers and footers
+
+Wrap groups of rows in `Section` to get grouped headers and footers — the SwiftUI
+equivalent of `SectionList`:
+
+```swift
+List {
+    Section("To do") {
+        ForEach(activeTasks) { TaskRow(task: $0) }
+    }
+
+    Section {
+        ForEach(doneTasks) { TaskRow(task: $0) }
+    } header: {
+        Text("Completed")
+    } footer: {
+        Text("\(doneTasks.count) finished this week")
+            .font(.caption)
+    }
+}
+```
+
+For nested, two-dimensional data, put `ForEach` of `Section` outside and `ForEach` of
+rows inside:
+
+```swift
+List {
+    ForEach(regions) { region in
+        Section(region.name) {
+            ForEach(region.cities) { city in
+                Text(city.name)
+            }
+        }
+    }
+}
+```
+
+<Callout type="rn">
+
+A `Section` maps to a `SectionList` section: the `header:` is `renderSectionHeader`, the
+`footer:` is `renderSectionFooter`, and the rows inside are that section's `data`. No
+separate `sections` array shape required — you just nest views.
+
+</Callout>
+
+## List styles
+
+`.listStyle(_:)` controls the visual treatment. The common ones on iOS:
+
+```swift
+List { /* ... */ }
+    .listStyle(.plain)         // flat, full-width rows, no card grouping
+    .listStyle(.insetGrouped)  // rounded inset cards (Settings app look) — default
+    .listStyle(.grouped)       // edge-to-edge grouped sections with gray gaps
+```
+
+| Style          | Looks like                                  | Use when                                    |
+| -------------- | ------------------------------------------- | ------------------------------------------- |
+| `.plain`       | Flat full-width rows                        | Feeds, search results, simple lists         |
+| `.insetGrouped`| Rounded inset cards with margins            | Forms, settings (this is the iOS default)   |
+| `.grouped`     | Edge-to-edge sections separated by gray     | Dense grouped data, older iOS look          |
+| `.sidebar`     | Collapsible sections                        | iPad/Mac navigation sidebars                |
+
+```swift
+List { /* ... */ }
+    .listStyle(.plain)
+    .scrollContentBackground(.hidden)   // hide the system background to show your own
+```
+
+## Row actions: swipe, delete, move
+
+`.swipeActions` attaches buttons to either edge of a row. Mark destructive ones with
+`role: .destructive`:
+
+```swift
+List {
+    ForEach(messages) { message in
+        MessageRow(message: message)
+            .swipeActions(edge: .leading) {
+                Button { store.toggleRead(message) } label: {
+                    Label("Read", systemImage: "envelope.open")
+                }
+            }
+            .swipeActions(edge: .trailing) {
+                Button(role: .destructive) {
+                    store.delete(message)
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                Button { store.flag(message) } label: {
+                    Label("Flag", systemImage: "flag")
+                }
+                .tint(.orange)
+            }
+    }
+}
+```
+
+`.onDelete` gives you the standard swipe-to-delete with zero custom gestures, and
+`.onMove` enables drag-to-reorder. Both attach to the `ForEach`, not individual rows.
+Pair `.onMove` with an `EditButton` in the toolbar to enter edit mode:
+
+```swift
+struct TaskList: View {
+    @State private var tasks: [Task] = []
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(tasks) { task in
+                    Text(task.title)
+                }
+                .onDelete { offsets in
+                    tasks.remove(atOffsets: offsets)
+                }
+                .onMove { source, destination in
+                    tasks.move(fromOffsets: source, toOffset: destination)
+                }
+            }
+            .toolbar { EditButton() }
+        }
+    }
+}
+```
+
+<Callout type="rn">
+
+In React Native this is `react-native-gesture-handler` plus a swipeable library plus a
+draggable-list package, all wired by hand. SwiftUI ships swipe-to-delete (`.onDelete`),
+reorder (`.onMove`), and custom swipe buttons (`.swipeActions`) natively — no
+dependencies, no gesture code. `EditButton` toggles the same edit mode you'd build
+manually with a state flag.
+
+</Callout>
+
+<Callout type="note">
+
+`.onDelete` and `.onMove` hand you `IndexSet` / index offsets, not the items themselves.
+Mutate your array with the `atOffsets:` / `fromOffsets:toOffset:` helpers as shown — they
+exist precisely for this.
+
+</Callout>
+
+## Selection
+
+Pass a `selection:` binding to `List` to get built-in selection. A single optional id is
+single-select; a `Set` of ids is multi-select (rows gain checkmarks in edit mode):
+
+```swift
+struct PickerList: View {
+    let tasks: [Task]
+    @State private var selection = Set<Task.ID>()   // multi-select
+
+    var body: some View {
+        NavigationStack {
+            List(tasks, selection: $selection) { task in
+                Text(task.title)
+            }
+            .toolbar { EditButton() }
+            .navigationTitle("\(selection.count) selected")
+        }
+    }
+}
+```
+
+For single selection, use an optional id instead:
+
+```swift
+@State private var selected: Task.ID?
+List(tasks, selection: $selected) { task in
+    Text(task.title)
+}
+```
+
+<Callout type="rn">
+
+There's no managing a `selectedIds` Set by hand with `onPress` toggles. You give `List`
+a binding and it owns the selection state, the tap handling, and the checkmark UI.
+`Task.ID` is just the type of the model's `id` (here `UUID`).
+
+</Callout>
+
+## Pull to refresh
+
+`.refreshable` adds pull-to-refresh to a `List`. The closure is `async` — SwiftUI shows
+and hides the spinner around it automatically:
+
+```swift
+List(store.tasks) { task in
+    TaskRow(task: task)
+}
+.refreshable {
+    await store.reload()
+}
+```
+
+<Callout type="rn">
+
+`.refreshable` is `RefreshControl`, minus the boilerplate. There's no `refreshing` state
+flag and no `onRefresh` callback to flip it — you just write an `async` body and SwiftUI
+manages the spinner's lifecycle from when the body starts to when it returns. See
+[Concurrency](/concurrency) for `async`/`await`.
+
+</Callout>
+
+## Search
+
+`.searchable` adds a system search bar bound to a `String`. You filter the data yourself
+based on that text:
+
+```swift
+struct SearchableTasks: View {
+    let tasks: [Task]
+    @State private var query = ""
+
+    var filtered: [Task] {
+        query.isEmpty
+            ? tasks
+            : tasks.filter { $0.title.localizedCaseInsensitiveContains(query) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(filtered) { task in
+                Text(task.title)
+            }
+            .searchable(text: $query, prompt: "Search tasks")
+        }
+    }
+}
+```
+
+<Callout type="note">
+
+`.searchable` only supplies the bar and the bound text — **you** own the filtering.
+Compute the filtered array from the query (a computed property is fine for small data;
+debounce or precompute for large sets). It needs an enclosing `NavigationStack` to place
+the bar.
+
+</Callout>
+
+## ScrollView and lazy stacks
+
+When your content isn't a uniform list of rows — cards, custom layouts, a horizontal
+carousel — drop `List` and use `ScrollView` with a stack. A plain `VStack` renders every
+child up front; the **lazy** variants build children only as they scroll into view:
+
+```swift
+ScrollView {                       // .vertical by default
+    LazyVStack(spacing: 16) {
+        ForEach(items) { item in
+            CardView(item: item)
+        }
+    }
+    .padding()
+}
+
+ScrollView(.horizontal) {          // horizontal carousel
+    LazyHStack(spacing: 12) {
+        ForEach(items) { item in
+            CardView(item: item)
+        }
+    }
+}
+```
+
+<Callout type="rn">
+
+`ScrollView` + `VStack` is RN's `<ScrollView>` with a `.map()` inside — everything mounts
+immediately. `LazyVStack` / `LazyHStack` virtualize like `FlatList` / horizontal
+`FlatList`, mounting rows as they appear. `ScrollView` takes an axes argument
+(`.horizontal`, `.vertical`, or `[.horizontal, .vertical]`) just like RN's `horizontal`
+prop.
+
+</Callout>
+
+Which container should you use?
+
+| Need                                          | Use                          |
+| --------------------------------------------- | ---------------------------- |
+| Uniform rows, separators, swipe/edit/select   | `List`                       |
+| Long list of custom cards/layouts             | `ScrollView` + `LazyVStack`  |
+| Horizontal carousel                           | `ScrollView(.horizontal)` + `LazyHStack` |
+| Short, fully-visible content                  | `ScrollView` + `VStack`      |
+
+<Callout type="tip">
+
+`List` gives you separators, swipe actions, sections, selection, and edit mode for free —
+recreating those on a `LazyVStack` is real work. Choose `ScrollView` + lazy stacks only
+when you need full visual control and don't want list chrome.
+
+</Callout>
+
+## Programmatic scrolling and row styling
+
+Two ways to scroll to a specific item. The classic `ScrollViewReader` gives you a `proxy`
+with `scrollTo(_:anchor:)`, keyed off each child's `.id(_:)`:
+
+```swift
+ScrollViewReader { proxy in
+    ScrollView {
+        LazyVStack {
+            ForEach(items) { item in
+                CardView(item: item)
+                    .id(item.id)
+            }
+        }
+    }
+    .safeAreaInset(edge: .bottom) {
+        Button("Jump to last") {
+            withAnimation {
+                proxy.scrollTo(items.last?.id, anchor: .bottom)
+            }
+        }
+    }
+}
+```
+
+On iOS 17+, `.scrollPosition(id:)` binds the top-most visible item to state — pair it with
+`.scrollTargetLayout()` so SwiftUI knows which views are scroll targets. Set the binding to
+scroll; read it to track position:
+
+```swift
+@State private var topItem: Item.ID?
+
+ScrollView {
+    LazyVStack {
+        ForEach(items) { item in
+            CardView(item: item)
+        }
+    }
+    .scrollTargetLayout()
+}
+.scrollPosition(id: $topItem)
+```
+
+<Callout type="rn">
+
+`proxy.scrollTo(id)` is `flatListRef.current.scrollToItem({ item })`, and
+`.scrollPosition(id:)` is roughly `onViewableItemsChanged` collapsed into a single
+two-way binding — set it to scroll, read it to know where you are.
+
+</Callout>
+
+Per-row appearance is controlled by row modifiers, which work inside `List` (not lazy
+stacks). The most-used: hide a separator and set a row background:
+
+```swift
+List {
+    ForEach(tasks) { task in
+        TaskRow(task: task)
+            .listRowSeparator(.hidden)              // hide this row's separators
+            .listRowBackground(Color.blue.opacity(0.08))
+            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+    }
+}
+```
+
+<Callout type="warn">
+
+`.listRowSeparator`, `.listRowBackground`, and `.listRowInsets` only apply to rows of a
+`List`. They do nothing on a `LazyVStack` — there, style each child view directly (e.g.
+`.background(...)`, `Divider()`). Also note `.listRowSeparator(.hidden)` is a *preference*:
+the list style is the final arbiter, so some styles may still suppress the top edge.
+
+</Callout>
